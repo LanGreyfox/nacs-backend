@@ -84,6 +84,10 @@ struct TransferInfoResponse {
     progress_bytes: u64,
     total_bytes: u64,
     username: String,
+    pending_chunks: usize,
+    pipeline_depth: usize,
+    retry_count: u32,
+    throughput_bytes_per_sec: u64,
 }
 
 impl From<P2pTransferInfo> for TransferInfoResponse {
@@ -95,6 +99,10 @@ impl From<P2pTransferInfo> for TransferInfoResponse {
             progress_bytes: t.progress_bytes,
             total_bytes: t.total_bytes,
             username: t.username,
+            pending_chunks: t.pending_chunks,
+            pipeline_depth: t.pipeline_depth,
+            retry_count: t.retry_count,
+            throughput_bytes_per_sec: t.throughput_bytes_per_sec,
         }
     }
 }

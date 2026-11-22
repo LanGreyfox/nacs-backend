@@ -7,9 +7,10 @@
 //! - Simple request/response over libp2p request-response
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use crc32fast::Hasher;
@@ -19,8 +20,70 @@ use tokio::sync::mpsc;
 
 use crate::db::{Database, EventEnvelope, EventKind, Manifest, async_file_checksum_and_size};
 
-/// Chunk size for streaming large files (4 MiB).
+/// Chunk size for streaming large files.
 const CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB chunks for memory-constrained devices
+const LARGE_FILE_THRESHOLD: u64 = 2 * CHUNK_SIZE as u64;
+const MAX_PIPELINE_DEPTH: usize = 4;
+const DEFAULT_PIPELINE_DEPTH: usize = 2;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SyncConfig {
+    pub pipeline_depth: usize,
+    pub max_inbound_chunks: usize,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            pipeline_depth: DEFAULT_PIPELINE_DEPTH,
+            max_inbound_chunks: DEFAULT_PIPELINE_DEPTH,
+        }
+    }
+}
+
+impl SyncConfig {
+    pub fn from_env() -> io::Result<Self> {
+        Ok(Self {
+            pipeline_depth: parse_bounded_env(
+                "P2P_SYNC_PIPELINE_DEPTH",
+                DEFAULT_PIPELINE_DEPTH,
+                MAX_PIPELINE_DEPTH,
+            )?,
+            max_inbound_chunks: parse_bounded_env(
+                "P2P_SYNC_MAX_INBOUND_CHUNKS",
+                DEFAULT_PIPELINE_DEPTH,
+                MAX_PIPELINE_DEPTH,
+            )?,
+        })
+    }
+
+    pub fn max_payload_bytes(self) -> usize {
+        self.max_inbound_chunks.saturating_mul(CHUNK_SIZE)
+    }
+}
+
+fn parse_bounded_env(name: &str, default: usize, maximum: usize) -> io::Result<usize> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(default);
+    };
+    let value = value
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{name} is not UTF-8")))?
+        .parse::<usize>()
+        .map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid {name}: {err}"),
+            )
+        })?;
+    if !(1..=maximum).contains(&value) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} must be between 1 and {maximum}"),
+        ));
+    }
+    Ok(value)
+}
 
 /// A lightweight, content-free description of a change that happened
 /// locally. Used both as the local channel message from the WebDAV layer to
@@ -113,6 +176,10 @@ pub struct TransferInfo {
     pub progress_bytes: u64,
     pub total_bytes: u64,
     pub username: String,
+    pub pending_chunks: usize,
+    pub pipeline_depth: usize,
+    pub retry_count: u32,
+    pub throughput_bytes_per_sec: u64,
 }
 
 /// Parameters for a queued pull operation.
@@ -133,7 +200,30 @@ struct ActiveTransfer {
     total_size: u64,
     hasher: Hasher,
     next_chunk_offset: u64,
+    next_request_offset: u64,
+    pending_offsets: HashSet<u64>,
+    buffered_chunks: BTreeMap<u64, (Vec<u8>, bool)>,
     file: Option<tokio::fs::File>,
+    started_at: Instant,
+    pipeline_depth: usize,
+}
+
+fn new_active_transfer(params: QueuedPullParams, pipeline_depth: usize) -> ActiveTransfer {
+    ActiveTransfer {
+        params,
+        temp_path: PathBuf::new(),
+        final_path: PathBuf::new(),
+        expected_checksum: String::new(),
+        total_size: 0,
+        hasher: Hasher::new(),
+        next_chunk_offset: 0,
+        next_request_offset: 0,
+        pending_offsets: HashSet::new(),
+        buffered_chunks: BTreeMap::new(),
+        file: None,
+        started_at: Instant::now(),
+        pipeline_depth,
+    }
 }
 
 /// Simple sync state - tracks at most one active transfer and a FIFO queue.
@@ -145,11 +235,19 @@ pub struct SyncState {
     queued_pulls: VecDeque<QueuedPullParams>,
     /// Retry count for current transfer (reset on success or new transfer)
     current_retry: u32,
+    config: SyncConfig,
 }
 
 impl SyncState {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_config(SyncConfig::default())
+    }
+
+    pub fn with_config(config: SyncConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
     }
 
     /// Returns true if a transfer is currently in progress.
@@ -203,6 +301,17 @@ impl SyncState {
             progress_bytes: t.next_chunk_offset,
             total_bytes: t.total_size,
             username: t.params.username.clone(),
+            pending_chunks: t.pending_offsets.len() + t.buffered_chunks.len(),
+            pipeline_depth: t.pipeline_depth,
+            retry_count: self.current_retry,
+            throughput_bytes_per_sec: {
+                let elapsed = t.started_at.elapsed().as_secs_f64();
+                if elapsed > 0.0 {
+                    (t.next_chunk_offset as f64 / elapsed) as u64
+                } else {
+                    0
+                }
+            },
         })
     }
 
@@ -232,16 +341,9 @@ impl SyncState {
             };
             // Store expected_checksum for later verification
             // For now, we'll get it from FileStart
-            self.current_transfer = Some(ActiveTransfer {
-                params,
-                temp_path: PathBuf::new(),
-                final_path: PathBuf::new(),
-                expected_checksum: _expected_checksum.unwrap_or_default(),
-                total_size: 0,
-                hasher: Hasher::new(),
-                next_chunk_offset: 0,
-                file: None,
-            });
+            let mut transfer = new_active_transfer(params, self.config.pipeline_depth);
+            transfer.expected_checksum = _expected_checksum.unwrap_or_default();
+            self.current_transfer = Some(transfer);
             self.current_retry = 0;
             println!("sync: start pull for {} from peer {}", resource_path, peer);
             Some(SyncRequest::FetchFile {
@@ -288,24 +390,14 @@ impl SyncState {
 
         // Start next queued pull
         if let Some(next) = self.queued_pulls.pop_front() {
+            let path = next.resource_path.clone();
             println!(
                 "sync: starting next queued pull for {} from peer {}",
                 next.resource_path, next.peer
             );
-            self.current_transfer = Some(ActiveTransfer {
-                params: next.clone(),
-                temp_path: PathBuf::new(),
-                final_path: PathBuf::new(),
-                expected_checksum: String::new(),
-                total_size: 0,
-                hasher: Hasher::new(),
-                next_chunk_offset: 0,
-                file: None,
-            });
+            self.current_transfer = Some(new_active_transfer(next, self.config.pipeline_depth));
             self.current_retry = 0;
-            return Some(SyncRequest::FetchFile {
-                path: next.resource_path,
-            });
+            return Some(SyncRequest::FetchFile { path });
         }
 
         None
@@ -324,32 +416,27 @@ impl SyncState {
             self.current_retry = 0;
             // Start next queued pull
             if let Some(next) = self.queued_pulls.pop_front() {
+                let path = next.resource_path.clone();
                 println!(
                     "sync: starting next queued pull for {} from peer {} (after retries exhausted)",
                     next.resource_path, next.peer
                 );
-                self.current_transfer = Some(ActiveTransfer {
-                    params: next.clone(),
-                    temp_path: PathBuf::new(),
-                    final_path: PathBuf::new(),
-                    expected_checksum: String::new(),
-                    total_size: 0,
-                    hasher: Hasher::new(),
-                    next_chunk_offset: 0,
-                    file: None,
-                });
+                self.current_transfer = Some(new_active_transfer(next, self.config.pipeline_depth));
                 self.current_retry = 0;
-                return Some(SyncRequest::FetchFile {
-                    path: next.resource_path,
-                });
+                return Some(SyncRequest::FetchFile { path });
             }
             return None;
         }
 
         self.current_retry += 1;
-        if let Some(current) = &self.current_transfer {
+        if let Some(current) = &mut self.current_transfer {
             // Clean up temp file from failed attempt
+            current.file.take();
             let _ = std::fs::remove_file(&current.temp_path);
+            current.next_chunk_offset = 0;
+            current.next_request_offset = 0;
+            current.pending_offsets.clear();
+            current.buffered_chunks.clear();
             println!(
                 "sync: retrying transfer for {} from peer {} (attempt {}/{})",
                 current.params.resource_path, current.params.peer, self.current_retry, MAX_RETRIES
@@ -380,46 +467,65 @@ impl SyncState {
             self.current_retry = 0;
             // Start next queued pull (from any peer)
             if let Some(next) = self.queued_pulls.pop_front() {
+                let path = next.resource_path.clone();
                 println!(
                     "sync: starting next queued pull for {} from peer {} (after cancel)",
                     next.resource_path, next.peer
                 );
-                self.current_transfer = Some(ActiveTransfer {
-                    params: next.clone(),
-                    temp_path: PathBuf::new(),
-                    final_path: PathBuf::new(),
-                    expected_checksum: String::new(),
-                    total_size: 0,
-                    hasher: Hasher::new(),
-                    next_chunk_offset: 0,
-                    file: None,
-                });
+                self.current_transfer = Some(new_active_transfer(next, self.config.pipeline_depth));
                 self.current_retry = 0;
-                return Ok(Some(SyncRequest::FetchFile {
-                    path: next.resource_path,
-                }));
+                return Ok(Some(SyncRequest::FetchFile { path }));
             }
         }
 
         Ok(None)
     }
 
-    /// Handle FileStart response - initialize the chunked transfer.
-    /// Returns the first FetchFileChunk request to send.
-    pub fn handle_file_start(
+    /// Fills the bounded transfer window with chunk requests.
+    fn fill_pipeline(&mut self) -> Vec<SyncRequest> {
+        let Some(transfer) = self.current_transfer.as_mut() else {
+            return Vec::new();
+        };
+        let path = transfer.params.resource_path.clone();
+        let mut requests = Vec::new();
+        while transfer.pending_offsets.len() + transfer.buffered_chunks.len()
+            < transfer.pipeline_depth
+        {
+            let offset = transfer.next_request_offset;
+            if offset >= transfer.total_size && transfer.total_size != 0 {
+                break;
+            }
+            if !transfer.pending_offsets.insert(offset) {
+                break;
+            }
+            requests.push(SyncRequest::FetchFileChunk {
+                path: path.clone(),
+                offset,
+            });
+            if transfer.total_size == 0 {
+                break;
+            }
+            transfer.next_request_offset = transfer
+                .next_request_offset
+                .saturating_add(CHUNK_SIZE as u64);
+        }
+        requests
+    }
+
+    pub fn handle_file_start_window(
         &mut self,
         data_dir: &Path,
         path: String,
         total_size: u64,
         checksum: String,
-    ) -> io::Result<Option<SyncRequest>> {
+    ) -> io::Result<Vec<SyncRequest>> {
         println!(
             "sync: handle_file_start called for {} ({} bytes)",
             path, total_size
         );
         let Some(transfer) = self.current_transfer.as_mut() else {
             println!("sync: handle_file_start - no current transfer");
-            return Ok(None);
+            return Ok(Vec::new());
         };
 
         if transfer.params.resource_path != path {
@@ -427,7 +533,7 @@ impl SyncState {
                 "sync: handle_file_start - path mismatch: expected {}, got {}",
                 transfer.params.resource_path, path
             );
-            return Ok(None);
+            return Ok(Vec::new());
         }
 
         let final_path = fs_path_from_wire_path(data_dir, &path);
@@ -450,23 +556,41 @@ impl SyncState {
         transfer.total_size = total_size;
         transfer.hasher = Hasher::new();
         transfer.next_chunk_offset = 0;
+        transfer.next_request_offset = 0;
+        transfer.pending_offsets.clear();
+        transfer.buffered_chunks.clear();
         transfer.file = Some(async_file);
+        transfer.started_at = Instant::now();
+        transfer.pipeline_depth = if total_size > LARGE_FILE_THRESHOLD {
+            self.config.pipeline_depth
+        } else {
+            1
+        };
 
         println!(
-            "sync: file start {} ({} bytes), requesting first chunk",
-            path, total_size
+            "sync: file start {} ({} bytes), pipeline depth {}",
+            path, total_size, transfer.pipeline_depth
         );
 
-        // Request first chunk
-        Ok(Some(SyncRequest::FetchFileChunk {
-            path: path.clone(),
-            offset: 0,
-        }))
+        Ok(self.fill_pipeline())
+    }
+
+    pub fn handle_file_start(
+        &mut self,
+        data_dir: &Path,
+        path: String,
+        total_size: u64,
+        checksum: String,
+    ) -> io::Result<Option<SyncRequest>> {
+        Ok(self
+            .handle_file_start_window(data_dir, path, total_size, checksum)?
+            .into_iter()
+            .next())
     }
 
     /// Handle FileChunk response - write chunk to temp file.
     /// Returns next FetchFileChunk request if more chunks needed, or None if complete.
-    pub async fn handle_file_chunk(
+    pub async fn handle_file_chunk_window(
         &mut self,
         _data_dir: &Path,
         database: &Database,
@@ -474,7 +598,7 @@ impl SyncState {
         data: Vec<u8>,
         offset: u64,
         is_last: bool,
-    ) -> io::Result<Option<SyncRequest>> {
+    ) -> io::Result<Vec<SyncRequest>> {
         println!(
             "sync: handle_file_chunk for {} (offset={}, size={}, last={})",
             path,
@@ -484,7 +608,7 @@ impl SyncState {
         );
         let Some(transfer) = self.current_transfer.as_mut() else {
             println!("sync: handle_file_chunk - no current transfer");
-            return Ok(None);
+            return Ok(Vec::new());
         };
 
         if transfer.params.resource_path != path {
@@ -492,30 +616,47 @@ impl SyncState {
                 "sync: handle_file_chunk - path mismatch: expected {}, got {}",
                 transfer.params.resource_path, path
             );
-            return Ok(None);
+            return Ok(Vec::new());
         }
 
         let end = offset.checked_add(data.len() as u64);
-        if offset != transfer.next_chunk_offset
+        if !transfer.pending_offsets.remove(&offset) {
+            if transfer.file.is_none() {
+                return Ok(self.retry_current().into_iter().collect());
+            }
+            println!("sync: ignoring duplicate or stale chunk for {path} at offset {offset}");
+            return Ok(Vec::new());
+        }
+        let invalid = data.len() > CHUNK_SIZE
             || (data.is_empty() && transfer.total_size != 0)
             || end.is_none_or(|end| end > transfer.total_size)
             || end.is_some_and(|end| is_last != (end == transfer.total_size))
-        {
+            || (!is_last && end.is_some_and(|end| end % CHUNK_SIZE as u64 != 0));
+        if invalid {
             eprintln!("sync: invalid chunk for {path} at offset {offset}; retrying");
-            return Ok(self.retry_current());
+            return Ok(self.retry_current().into_iter().collect());
+        }
+        transfer.buffered_chunks.insert(offset, (data, is_last));
+
+        use tokio::io::AsyncWriteExt;
+        let mut completed = false;
+        while let Some((data, is_last)) =
+            transfer.buffered_chunks.remove(&transfer.next_chunk_offset)
+        {
+            transfer.file.as_mut().unwrap().write_all(&data).await?;
+            transfer.hasher.update(&data);
+            transfer.next_chunk_offset += data.len() as u64;
+            println!(
+                "sync: wrote chunk to temp file, total written so far: {}",
+                transfer.next_chunk_offset
+            );
+            if is_last {
+                completed = true;
+                break;
+            }
         }
 
-        // Write chunk to temp file
-        use tokio::io::AsyncWriteExt;
-        transfer.file.as_mut().unwrap().write_all(&data).await?;
-        println!(
-            "sync: wrote chunk to temp file, total written so far: {}",
-            transfer.next_chunk_offset + data.len() as u64
-        );
-        transfer.hasher.update(&data);
-        transfer.next_chunk_offset = offset + data.len() as u64;
-
-        if is_last {
+        if completed {
             // Verify checksum (clone hasher since finalize takes ownership)
             let actual_checksum = format!("{:08x}", transfer.hasher.clone().finalize());
             if actual_checksum != transfer.expected_checksum {
@@ -525,7 +666,7 @@ impl SyncState {
                 );
                 let _ = transfer.file.as_mut().unwrap().shutdown().await;
                 let _ = std::fs::remove_file(&transfer.temp_path);
-                return Ok(self.retry_current());
+                return Ok(self.retry_current().into_iter().collect());
             }
 
             // Move temp file to final location
@@ -553,14 +694,26 @@ impl SyncState {
             let peer = transfer.params.peer;
             let path = transfer.params.resource_path.clone();
             let next = self.finish_transfer(peer, &path);
-            Ok(next)
+            Ok(next.into_iter().collect())
         } else {
-            // Request next chunk
-            Ok(Some(SyncRequest::FetchFileChunk {
-                path: path.clone(),
-                offset: transfer.next_chunk_offset,
-            }))
+            Ok(self.fill_pipeline())
         }
+    }
+
+    pub async fn handle_file_chunk(
+        &mut self,
+        data_dir: &Path,
+        database: &Database,
+        path: String,
+        data: Vec<u8>,
+        offset: u64,
+        is_last: bool,
+    ) -> io::Result<Option<SyncRequest>> {
+        Ok(self
+            .handle_file_chunk_window(data_dir, database, path, data, offset, is_last)
+            .await?
+            .into_iter()
+            .next())
     }
 }
 
@@ -902,6 +1055,19 @@ pub async fn handle_file_start(
     state.handle_file_start(data_dir, path, total_size, checksum)
 }
 
+pub async fn handle_file_start_window(
+    data_dir: &Path,
+    _database: &Database,
+    state: &mut SyncState,
+    _peer: PeerId,
+    path: String,
+    total_size: u64,
+    checksum: String,
+) -> io::Result<Vec<SyncRequest>> {
+    println!("sync: file start {} ({} bytes)", path, total_size);
+    state.handle_file_start_window(data_dir, path, total_size, checksum)
+}
+
 /// Handles a FileChunk response - writes chunk to temp file.
 /// Returns next FetchFileChunk request if more chunks needed, or next file request if complete.
 pub async fn handle_file_chunk(
@@ -922,6 +1088,27 @@ pub async fn handle_file_chunk(
     );
     state
         .handle_file_chunk(data_dir, database, path, data, offset, is_last)
+        .await
+}
+
+pub async fn handle_file_chunk_window(
+    data_dir: &Path,
+    database: &Database,
+    state: &mut SyncState,
+    path: String,
+    data: Vec<u8>,
+    offset: u64,
+    is_last: bool,
+) -> io::Result<Vec<SyncRequest>> {
+    println!(
+        "sync: received chunk {} ({} bytes, offset {}, last={})",
+        path,
+        data.len(),
+        offset,
+        is_last
+    );
+    state
+        .handle_file_chunk_window(data_dir, database, path, data, offset, is_last)
         .await
 }
 

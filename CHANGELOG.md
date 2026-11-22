@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Added bounded chunk pipelining for files larger than 2 MiB while retaining
+  the global one-file-at-a-time FIFO transfer model.
+- Moved inbound chunk preparation out of the P2P event loop and bounded active
+  chunk jobs and payload memory for low-powered devices.
+- Added configurable large-file pipeline depth and inbound chunk limits, plus
+  pending-chunk, retry, and throughput diagnostics in the status API.
+
+### Fixed
+
+- Track outbound transfer requests so delayed responses and request failures
+  cannot affect a later retry or another queued file.
+- Apply the existing bounded retry behavior when temporary-file initialization
+  or chunk I/O fails.
+
 ## [0.1.2] - 2026-11-16
 
 ### Changed

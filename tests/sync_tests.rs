@@ -8,8 +8,8 @@ use crc32fast::Hasher;
 use libp2p::PeerId;
 use nacs_backend::db::{Database, EventKind, Manifest, ManifestEntry, TombstoneEntry};
 use nacs_backend::sync::{
-    self, FileChangeEvent, SyncAction, SyncRequest, SyncResponse, SyncState, diff_manifests,
-    handle_fetch_request, handle_file_chunk, handle_file_start,
+    self, FileChangeEvent, SyncAction, SyncConfig, SyncRequest, SyncResponse, SyncState,
+    diff_manifests, handle_fetch_request, handle_file_chunk, handle_file_start,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -727,6 +727,199 @@ async fn handle_not_found_removes_pending_transfer() {
     }
 
     assert!(!state.is_busy());
+
+    fs::remove_dir_all(&sqlite_dir).ok();
+    fs::remove_dir_all(&data_dir).ok();
+}
+
+#[tokio::test]
+async fn large_file_uses_bounded_pipeline_and_orders_chunks() {
+    const CHUNK_SIZE: usize = 1024 * 1024;
+    let sqlite_dir = temp_dir("sync-pipeline-sqlite");
+    let data_dir = temp_dir("sync-pipeline-data");
+    fs::create_dir_all(&data_dir).expect("data dir should be created");
+    let database = Database::open(&sqlite_dir, &data_dir)
+        .await
+        .expect("database should open");
+    let peer = PeerId::random();
+    let mut state = SyncState::with_config(SyncConfig {
+        pipeline_depth: 2,
+        max_inbound_chunks: 2,
+    });
+    let content: Vec<u8> = (0..(2 * CHUNK_SIZE + 17))
+        .map(|index| (index % 251) as u8)
+        .collect();
+
+    state.start_pull(
+        &data_dir,
+        peer,
+        "/large.bin".to_string(),
+        None,
+        EventKind::Created,
+        "peer:test".to_string(),
+    );
+    let initial = state
+        .handle_file_start_window(
+            &data_dir,
+            "/large.bin".to_string(),
+            content.len() as u64,
+            crc32_hex(&content),
+        )
+        .expect("file start should succeed");
+
+    assert_eq!(initial.len(), 2);
+    assert!(matches!(
+        &initial[0],
+        SyncRequest::FetchFileChunk { offset: 0, .. }
+    ));
+    assert!(matches!(
+        &initial[1],
+        SyncRequest::FetchFileChunk { offset, .. } if *offset == CHUNK_SIZE as u64
+    ));
+
+    let second = state
+        .handle_file_chunk_window(
+            &data_dir,
+            &database,
+            "/large.bin".to_string(),
+            content[CHUNK_SIZE..2 * CHUNK_SIZE].to_vec(),
+            CHUNK_SIZE as u64,
+            false,
+        )
+        .await
+        .expect("out-of-order chunk should be buffered");
+    assert!(
+        second.is_empty(),
+        "buffered chunks must not grow the window"
+    );
+    assert!(!data_dir.join("large.bin").exists());
+
+    let next = state
+        .handle_file_chunk_window(
+            &data_dir,
+            &database,
+            "/large.bin".to_string(),
+            content[..CHUNK_SIZE].to_vec(),
+            0,
+            false,
+        )
+        .await
+        .expect("first chunk should flush the ordered buffer");
+    assert_eq!(next.len(), 1);
+    assert!(matches!(
+        &next[0],
+        SyncRequest::FetchFileChunk { offset, .. } if *offset == (2 * CHUNK_SIZE) as u64
+    ));
+    assert!(!data_dir.join("large.bin").exists());
+
+    let complete = state
+        .handle_file_chunk_window(
+            &data_dir,
+            &database,
+            "/large.bin".to_string(),
+            content[2 * CHUNK_SIZE..].to_vec(),
+            (2 * CHUNK_SIZE) as u64,
+            true,
+        )
+        .await
+        .expect("last chunk should complete transfer");
+    assert!(complete.is_empty());
+    assert_eq!(fs::read(data_dir.join("large.bin")).unwrap(), content);
+    assert!(!data_dir.join("large.p2p-tmp").exists());
+    assert!(!state.is_busy());
+
+    fs::remove_dir_all(&sqlite_dir).ok();
+    fs::remove_dir_all(&data_dir).ok();
+}
+
+#[tokio::test]
+async fn small_file_does_not_enable_pipeline() {
+    const CHUNK_SIZE: u64 = 1024 * 1024;
+    let data_dir = temp_dir("sync-small-window-data");
+    fs::create_dir_all(&data_dir).expect("data dir should be created");
+    let mut state = SyncState::with_config(SyncConfig {
+        pipeline_depth: 4,
+        max_inbound_chunks: 4,
+    });
+    state.start_pull(
+        &data_dir,
+        PeerId::random(),
+        "/small.bin".to_string(),
+        None,
+        EventKind::Created,
+        "peer:test".to_string(),
+    );
+
+    let requests = state
+        .handle_file_start_window(
+            &data_dir,
+            "/small.bin".to_string(),
+            2 * CHUNK_SIZE,
+            "checksum".to_string(),
+        )
+        .expect("file start should succeed");
+
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(
+        &requests[0],
+        SyncRequest::FetchFileChunk { offset: 0, .. }
+    ));
+
+    fs::remove_dir_all(&data_dir).ok();
+}
+
+#[tokio::test]
+async fn duplicate_chunk_does_not_restart_transfer() {
+    let sqlite_dir = temp_dir("sync-duplicate-sqlite");
+    let data_dir = temp_dir("sync-duplicate-data");
+    fs::create_dir_all(&data_dir).expect("data dir should be created");
+    let database = Database::open(&sqlite_dir, &data_dir)
+        .await
+        .expect("database should open");
+    let mut state = SyncState::new();
+    let content = b"single chunk";
+    state.start_pull(
+        &data_dir,
+        PeerId::random(),
+        "/duplicate.txt".to_string(),
+        None,
+        EventKind::Created,
+        "peer:test".to_string(),
+    );
+    state
+        .handle_file_start_window(
+            &data_dir,
+            "/duplicate.txt".to_string(),
+            content.len() as u64,
+            crc32_hex(content),
+        )
+        .expect("file start should succeed");
+
+    let completed = state
+        .handle_file_chunk_window(
+            &data_dir,
+            &database,
+            "/duplicate.txt".to_string(),
+            content.to_vec(),
+            0,
+            true,
+        )
+        .await
+        .expect("first chunk should complete");
+    assert!(completed.is_empty());
+    let duplicate = state
+        .handle_file_chunk_window(
+            &data_dir,
+            &database,
+            "/duplicate.txt".to_string(),
+            content.to_vec(),
+            0,
+            true,
+        )
+        .await
+        .expect("duplicate should be ignored");
+    assert!(duplicate.is_empty());
+    assert_eq!(fs::read(data_dir.join("duplicate.txt")).unwrap(), content);
 
     fs::remove_dir_all(&sqlite_dir).ok();
     fs::remove_dir_all(&data_dir).ok();
