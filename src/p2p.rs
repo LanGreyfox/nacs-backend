@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     error::Error,
     io,
@@ -90,6 +90,7 @@ const SYNC_PROTOCOL: &str = "/nacs-backend/sync/1";
 // Response size limit: allow large files (200 MB for chunked transfers)
 const SYNC_RESPONSE_SIZE_MAXIMUM: u64 = 200 * 1024 * 1024;
 const MAX_BACKGROUND_REQUESTS: usize = 32;
+const MAX_PENDING_CHUNK_REQUESTS: usize = 32;
 
 enum BackgroundResult {
     Response {
@@ -104,6 +105,72 @@ enum BackgroundResult {
         remote: Manifest,
         local: io::Result<Manifest>,
     },
+}
+
+struct PendingChunkRequest {
+    peer: PeerId,
+    request_id: request_response::InboundRequestId,
+    channel: request_response::ResponseChannel<SyncResponse>,
+    path: String,
+    offset: u64,
+}
+
+fn spawn_inbound_chunk_request(
+    request: PendingChunkRequest,
+    data_dir: &Path,
+    background: &mut tokio::task::JoinSet<BackgroundResult>,
+    inbound_jobs: &mut HashMap<
+        request_response::InboundRequestId,
+        (PeerId, tokio::task::AbortHandle),
+    >,
+    inbound_chunk_jobs: &mut HashSet<request_response::InboundRequestId>,
+) {
+    let PendingChunkRequest {
+        peer,
+        request_id,
+        channel,
+        path,
+        offset,
+    } = request;
+    let data_dir = data_dir.to_path_buf();
+    let handle = background.spawn(async move {
+        let response = sync::handle_fetch_chunk(&data_dir, &path, offset).await;
+        BackgroundResult::Response {
+            peer,
+            request_id,
+            channel,
+            response: Ok(response),
+        }
+    });
+    inbound_jobs.insert(request_id, (peer, handle));
+    inbound_chunk_jobs.insert(request_id);
+}
+
+fn start_queued_inbound_chunks(
+    pending: &mut VecDeque<PendingChunkRequest>,
+    data_dir: &Path,
+    background: &mut tokio::task::JoinSet<BackgroundResult>,
+    inbound_jobs: &mut HashMap<
+        request_response::InboundRequestId,
+        (PeerId, tokio::task::AbortHandle),
+    >,
+    inbound_chunk_jobs: &mut HashSet<request_response::InboundRequestId>,
+    max_inbound_chunks: usize,
+) {
+    while inbound_chunk_jobs.len() < max_inbound_chunks
+        && background.len() < MAX_BACKGROUND_REQUESTS
+    {
+        let Some(request) = pending.pop_front() else {
+            break;
+        };
+        spawn_inbound_chunk_request(
+            request,
+            data_dir,
+            background,
+            inbound_jobs,
+            inbound_chunk_jobs,
+        );
+    }
 }
 
 fn send_transfer_request(
@@ -401,6 +468,7 @@ async fn run_swarm_with_config(
     let mut background = tokio::task::JoinSet::new();
     let mut inbound_jobs = HashMap::new();
     let mut inbound_chunk_jobs = HashSet::new();
+    let mut pending_chunk_requests = VecDeque::new();
     let mut outbound_transfer_requests = HashMap::new();
 
     loop {
@@ -421,8 +489,24 @@ async fn run_swarm_with_config(
                             }
                             Err(err) => eprintln!("sync: request preparation failed for {peer} ({request_id}): {err}"),
                         }
+                        start_queued_inbound_chunks(
+                            &mut pending_chunk_requests,
+                            &data_dir,
+                            &mut background,
+                            &mut inbound_jobs,
+                            &mut inbound_chunk_jobs,
+                            sync_config.max_inbound_chunks,
+                        );
                     }
                     Ok(BackgroundResult::Reconcile { peer, connection, remote, local }) => {
+                        start_queued_inbound_chunks(
+                            &mut pending_chunk_requests,
+                            &data_dir,
+                            &mut background,
+                            &mut inbound_jobs,
+                            &mut inbound_chunk_jobs,
+                            sync_config.max_inbound_chunks,
+                        );
                         if !peer_info.get(&peer).is_some_and(|info| info.addresses.contains_key(&connection)) {
                             continue;
                         }
@@ -459,6 +543,14 @@ async fn run_swarm_with_config(
                         if !err.is_cancelled() {
                             eprintln!("sync: background task failed: {err}");
                         }
+                        start_queued_inbound_chunks(
+                            &mut pending_chunk_requests,
+                            &data_dir,
+                            &mut background,
+                            &mut inbound_jobs,
+                            &mut inbound_chunk_jobs,
+                            sync_config.max_inbound_chunks,
+                        );
                     }
                 }
             }
@@ -536,29 +628,35 @@ async fn run_swarm_with_config(
                                 inbound_jobs.insert(request_id, (peer, handle));
                             }
                             SyncRequest::FetchFileChunk { path, offset } => {
-                                if inbound_chunk_jobs.len() >= sync_config.max_inbound_chunks {
-                                    eprintln!(
-                                        "sync: inbound chunk budget exhausted; deferring {path} at offset {offset} from {peer}"
-                                    );
-                                    let _ = swarm.behaviour_mut().sync.send_response(
-                                        channel,
-                                        SyncResponse::NotFound { path },
-                                    );
+                                let request = PendingChunkRequest {
+                                    peer,
+                                    request_id,
+                                    channel,
+                                    path,
+                                    offset,
+                                };
+                                if inbound_chunk_jobs.len()
+                                    >= sync_config.max_inbound_chunks
+                                    || background.len() >= MAX_BACKGROUND_REQUESTS
+                                {
+                                    if pending_chunk_requests.len()
+                                        >= MAX_PENDING_CHUNK_REQUESTS
+                                    {
+                                        eprintln!(
+                                            "sync: pending chunk queue is full; dropping request from {peer}"
+                                        );
+                                    } else {
+                                        pending_chunk_requests.push_back(request);
+                                    }
                                     continue;
                                 }
-                                let data_dir = data_dir.clone();
-                                let handle = background.spawn(async move {
-                                    let response =
-                                        sync::handle_fetch_chunk(&data_dir, &path, offset).await;
-                                    BackgroundResult::Response {
-                                        peer,
-                                        request_id,
-                                        channel,
-                                        response: Ok(response),
-                                    }
-                                });
-                                inbound_jobs.insert(request_id, (peer, handle));
-                                inbound_chunk_jobs.insert(request_id);
+                                spawn_inbound_chunk_request(
+                                    request,
+                                    &data_dir,
+                                    &mut background,
+                                    &mut inbound_jobs,
+                                    &mut inbound_chunk_jobs,
+                                );
                             }
                             SyncRequest::Event(event) => {
                                 let _ = swarm.behaviour_mut().sync.send_response(channel, SyncResponse::Ack);
@@ -785,7 +883,16 @@ async fn run_swarm_with_config(
                             handle.abort();
                         }
                         inbound_chunk_jobs.remove(&request_id);
+                        pending_chunk_requests.retain(|request| request.request_id != request_id);
                         eprintln!("inbound sync request from {peer} failed: {error}");
+                        start_queued_inbound_chunks(
+                            &mut pending_chunk_requests,
+                            &data_dir,
+                            &mut background,
+                            &mut inbound_jobs,
+                            &mut inbound_chunk_jobs,
+                            sync_config.max_inbound_chunks,
+                        );
                     }
                     SwarmEvent::Behaviour(DiscoveryBehaviourEvent::Sync(request_response::Event::ResponseSent { .. })) => {},
                     SwarmEvent::ConnectionClosed {
@@ -810,6 +917,7 @@ async fn run_swarm_with_config(
                                     true
                                 }
                             });
+                            pending_chunk_requests.retain(|request| request.peer != peer_id);
                             match sync_state.cancel_peer(peer_id).await {
                                 Ok(Some(request)) => {
                                     if let Some(transfer_peer) = sync_state.current_transfer_peer() {

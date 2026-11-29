@@ -12,7 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added bounded chunk pipelining for files larger than 2 MiB while retaining
   the global one-file-at-a-time FIFO transfer model.
 - Moved inbound chunk preparation out of the P2P event loop and bounded active
-  chunk jobs and payload memory for low-powered devices.
+  chunk jobs and payload memory for low-powered devices. Chunk requests that
+  exceed active capacity are held in a bounded queue instead of being reported
+  as missing files.
 - Added configurable large-file pipeline depth and inbound chunk limits, plus
   pending-chunk, retry, and throughput diagnostics in the status API.
 
