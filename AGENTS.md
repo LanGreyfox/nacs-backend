@@ -79,7 +79,8 @@
 ✅ P2P Transport: TCP with Noise encryption & Yamux multiplexing
 ✅ P2P Security: encrypted transport, but no mutual peer authentication yet
 ✅ P2P Sync Protocol: request-response CBOR under /nacs-backend/sync/1 (wire format unchanged and backwards compatible)
-✅ P2P Sync: Serial chunked transfers - one file at a time globally, FIFO queue, 1 MiB chunks streamed; CRC32 checksum verification
+✅ P2P Sync: Serial chunked transfers - one file at a time globally, FIFO queue, 1 MiB chunks; bounded pipelining for large files; CRC32 checksum verification
+✅ Large-file pipeline: default depth 2 and at most 2 inbound chunks prepared (configurable via `P2P_SYNC_PIPELINE_DEPTH` / `P2P_SYNC_MAX_INBOUND_CHUNKS`)
 ✅ Sync Request Timeout: 30 minutes (1800s) for large file transfers
 ✅ Idle Connection Timeout: 5 minutes (300s) to allow slow chunk transfers
 ✅ Max Response Size: 200 MB
@@ -208,7 +209,7 @@ pub async fn run_discovery(
 - **Discovery:** mDNS for automatic peer detection on LAN
 - **Identity:** Persistent peer identity stored in `./sqlite/p2p_identity.key`
 - **Port:** Configurable via `P2P_PORT` env var, defaults to 4001
-- **Sync mode:** Serial chunked - one file at a time globally, FIFO queue, 1 MiB chunks streamed; CRC32 checksum verification
+- **Sync mode:** Serial chunked - one file at a time globally, FIFO queue; files larger than 2 MiB use bounded pipelining with 1 MiB chunks; CRC32 checksum verification
 - **Request timeout:** 30 minutes (1800s) for large file transfers
 - **Idle connection timeout:** 5 minutes (300s) to allow slow chunk transfers
 - **Max response size:** 200 MB

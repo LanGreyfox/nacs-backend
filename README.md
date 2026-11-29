@@ -42,11 +42,17 @@ You can override host and port with environment variables:
 - `API_HOST` — bind host/IP for the REST API (default: `127.0.0.1`)
 - `API_PORT` — REST API bind port (default: `3000`)
 - `P2P_PORT` — libp2p listen port (default: `4001`)
+- `P2P_SYNC_PIPELINE_DEPTH` — chunk requests in flight for large files
+  (default: `2`, allowed: `1..=4`)
+- `P2P_SYNC_MAX_INBOUND_CHUNKS` — globally prepared inbound chunk responses
+  (default: `2`, allowed: `1..=4`)
 - `WEB_DIR` — directory containing the static web UI (default: `./web`)
 
-**Sync configuration (hardcoded defaults):**
+**Sync configuration:**
 - Chunk size: **1 MiB** (1048576 bytes) — hardcoded in `sync.rs`, not configurable via env var
-- Serial mode: **always enabled** — one file transfer at a time globally, FIFO queue, no pipelining
+- Serial mode: **always enabled** — one file transfer at a time globally, FIFO queue
+- Pipelining: enabled only for files larger than 2 MiB, with bounded chunk requests
+- Maximum prepared inbound chunk payload with defaults: **2 MiB**
 - Sync request timeout: **30 minutes** (for large file transfers)
 - Idle connection timeout: **5 minutes** (to allow slow chunk transfers)
 - Max response size: **200 MB**
@@ -102,7 +108,11 @@ Example responses:
       "event_kind": "create",
       "progress_bytes": 524288,
       "total_bytes": 1048576,
-      "username": "alice"
+      "username": "alice",
+      "pending_chunks": 2,
+      "pipeline_depth": 2,
+      "retry_count": 0,
+      "throughput_bytes_per_sec": 8388608
     },
     "queue_length": 2
   },
@@ -146,7 +156,18 @@ Each stored record includes the current folder, whether the resource is a file o
 - Sync decisions are made with last-write-wins timestamp comparison.
 - File contents are pulled on demand through `FetchFile` requests and `FetchFileChunk`/`FileChunk` responses (chunked streaming).
 - Transfers use **1 MiB chunks** (hardcoded) and are verified with CRC32 before the file is materialized locally.
-- **Serial mode is always enabled**: only one file transfer at a time globally, FIFO queue, no pipelining (window effectively 1).
+- **Serial mode is always enabled**: only one file transfer at a time globally, FIFO queue.
+- Files larger than 2 MiB use a bounded sliding window of chunk requests. The
+  default window is two chunks, reducing request/response roundtrips on large
+  files without starting another file transfer.
+- Out-of-order chunk responses are buffered only inside that small window and
+  are written to the temporary file in offset order.
+- Incoming chunk reads are prepared outside the P2P event loop. A separate
+  global limit bounds pending chunk tasks and payload memory, while WebDAV,
+  heartbeats, discovery, and status queries remain responsive.
+- Invalid chunks, checksum failures, timeouts, and I/O errors discard the active
+  window and retry the transfer from the beginning. The temporary file is never
+  published before successful CRC32 verification.
 - The wire protocol uses libp2p request-response with CBOR encoding under `/nacs-backend/sync/1`.
 
 This keeps the sync path bounded in memory and avoids eager pushes of file bytes.
@@ -186,7 +207,9 @@ cargo run
 
 If `P2P_PORT` is not set, the application listens on `4001`.
 
-Sync parameters (chunk size, serial mode, timeouts) are hardcoded defaults — see "Default configuration" above.
+Chunk size, serial mode, and timeouts remain fixed defaults. The large-file
+pipeline depth and inbound chunk limit are configurable — see "Default
+configuration" above.
 
 ## Multi-instance example (3 nodes)
 
@@ -210,7 +233,9 @@ Terminal 3:
 WEBDAV_USER="youruser" WEBDAV_PASS="yourpassword" WEBDAV_HOST="127.0.0.1" WEBDAV_PORT="4920" P2P_PORT="4003" cargo run
 ```
 
-For Raspberry Pi 2 or other low-memory devices, the serial chunked mode (1 MiB chunks, one file at a time) is the default and requires no special configuration:
+For Raspberry Pi 2 or other low-memory devices, the conservative pipeline
+profile is the default (1 MiB chunks, one file at a time, two requests in
+flight, at most two inbound chunks prepared):
 
 ```bash
 cargo run
@@ -244,6 +269,10 @@ Linux Dolphin example URL:
 - SQLite writes are handled by a dedicated background worker, so the WebDAV request path stays responsive.
 - Checksum values are computed for files and stored in the database.
 - P2P sync currently replicates file and folder state by exchanging manifests and pulling content only when needed, using **serial chunked transfers (1 MiB chunks, one file at a time)**.
+- Large-file transfers use bounded pipelining while retaining one active file
+  and the existing `/nacs-backend/sync/1` wire protocol.
+- `/api/v1/status` reports the active pipeline depth, pending chunks, retry
+  count, and current average throughput in addition to transfer progress.
 - For P2P, encryption is enabled at the transport layer, but mutual peer authentication is still a planned enhancement.
 - If you prefer a different behavior (for example: allow missing credentials, read from a config file, or support multiple users), I can update the implementation accordingly.
 

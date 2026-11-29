@@ -124,6 +124,10 @@ async fn status_returns_sync_and_transfer_information() {
                         progress_bytes: 5,
                         total_bytes: 10,
                         username: "alice".to_string(),
+                        pending_chunks: 1,
+                        pipeline_depth: 2,
+                        retry_count: 0,
+                        throughput_bytes_per_sec: 5,
                     }),
                     queue_length: 2,
                     peers_connected: 3,
@@ -151,6 +155,13 @@ async fn status_returns_sync_and_transfer_information() {
     assert_eq!(body["peers_connected"], 3);
     assert_eq!(body["sync"]["current_transfer"]["path"], "/note.txt");
     assert_eq!(body["sync"]["current_transfer"]["progress_bytes"], 5);
+    assert_eq!(body["sync"]["current_transfer"]["pending_chunks"], 1);
+    assert_eq!(body["sync"]["current_transfer"]["pipeline_depth"], 2);
+    assert_eq!(body["sync"]["current_transfer"]["retry_count"], 0);
+    assert_eq!(
+        body["sync"]["current_transfer"]["throughput_bytes_per_sec"],
+        5
+    );
     responder.await.unwrap();
     fs::remove_dir_all(dir).expect("temporary directory should be removed");
 }

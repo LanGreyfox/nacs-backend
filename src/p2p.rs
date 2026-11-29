@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     error::Error,
     io,
@@ -27,7 +27,7 @@ use libp2p::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::db::{Database, Manifest};
-use crate::sync::{self, FileChangeEvent, SyncRequest, SyncResponse, SyncState};
+use crate::sync::{self, FileChangeEvent, SyncConfig, SyncRequest, SyncResponse, SyncState};
 
 /// Query types for the P2P worker to expose status to the REST API.
 #[derive(Debug)]
@@ -54,6 +54,10 @@ pub struct P2pTransferInfo {
     pub progress_bytes: u64,
     pub total_bytes: u64,
     pub username: String,
+    pub pending_chunks: usize,
+    pub pipeline_depth: usize,
+    pub retry_count: u32,
+    pub throughput_bytes_per_sec: u64,
 }
 
 /// Information about a connected peer.
@@ -86,6 +90,7 @@ const SYNC_PROTOCOL: &str = "/nacs-backend/sync/1";
 // Response size limit: allow large files (200 MB for chunked transfers)
 const SYNC_RESPONSE_SIZE_MAXIMUM: u64 = 200 * 1024 * 1024;
 const MAX_BACKGROUND_REQUESTS: usize = 32;
+const MAX_PENDING_CHUNK_REQUESTS: usize = 32;
 
 enum BackgroundResult {
     Response {
@@ -100,6 +105,100 @@ enum BackgroundResult {
         remote: Manifest,
         local: io::Result<Manifest>,
     },
+}
+
+struct PendingChunkRequest {
+    peer: PeerId,
+    request_id: request_response::InboundRequestId,
+    channel: request_response::ResponseChannel<SyncResponse>,
+    path: String,
+    offset: u64,
+}
+
+fn spawn_inbound_chunk_request(
+    request: PendingChunkRequest,
+    data_dir: &Path,
+    background: &mut tokio::task::JoinSet<BackgroundResult>,
+    inbound_jobs: &mut HashMap<
+        request_response::InboundRequestId,
+        (PeerId, tokio::task::AbortHandle),
+    >,
+    inbound_chunk_jobs: &mut HashSet<request_response::InboundRequestId>,
+) {
+    let PendingChunkRequest {
+        peer,
+        request_id,
+        channel,
+        path,
+        offset,
+    } = request;
+    let data_dir = data_dir.to_path_buf();
+    let handle = background.spawn(async move {
+        let response = sync::handle_fetch_chunk(&data_dir, &path, offset).await;
+        BackgroundResult::Response {
+            peer,
+            request_id,
+            channel,
+            response: Ok(response),
+        }
+    });
+    inbound_jobs.insert(request_id, (peer, handle));
+    inbound_chunk_jobs.insert(request_id);
+}
+
+fn start_queued_inbound_chunks(
+    pending: &mut VecDeque<PendingChunkRequest>,
+    data_dir: &Path,
+    background: &mut tokio::task::JoinSet<BackgroundResult>,
+    inbound_jobs: &mut HashMap<
+        request_response::InboundRequestId,
+        (PeerId, tokio::task::AbortHandle),
+    >,
+    inbound_chunk_jobs: &mut HashSet<request_response::InboundRequestId>,
+    max_inbound_chunks: usize,
+) {
+    while inbound_chunk_jobs.len() < max_inbound_chunks
+        && background.len() < MAX_BACKGROUND_REQUESTS
+    {
+        let Some(request) = pending.pop_front() else {
+            break;
+        };
+        spawn_inbound_chunk_request(
+            request,
+            data_dir,
+            background,
+            inbound_jobs,
+            inbound_chunk_jobs,
+        );
+    }
+}
+
+fn send_transfer_request(
+    swarm: &mut Swarm<DiscoveryBehaviour>,
+    tracked: &mut HashMap<request_response::OutboundRequestId, (PeerId, String)>,
+    peer: PeerId,
+    request: SyncRequest,
+) {
+    let transfer_path = match &request {
+        SyncRequest::FetchFile { path } | SyncRequest::FetchFileChunk { path, .. } => {
+            Some(path.clone())
+        }
+        _ => None,
+    };
+    let request_id = swarm.behaviour_mut().sync.send_request(&peer, request);
+    if let Some(path) = transfer_path {
+        tracked.insert(request_id, (peer, path));
+    }
+}
+
+fn clear_transfer_requests(
+    tracked: &mut HashMap<request_response::OutboundRequestId, (PeerId, String)>,
+    peer: PeerId,
+    path: Option<&str>,
+) {
+    tracked.retain(|_, (request_peer, request_path)| {
+        *request_peer != peer || path.is_some_and(|path| request_path != path)
+    });
 }
 
 // The libp2p derive forwards uninhabited handler events in generated code.
@@ -203,10 +302,16 @@ impl ConnectionHandler for KeepAliveConnectionHandler {
         match event {
             ConnectionEvent::FullyNegotiatedInbound(FullyNegotiatedInbound {
                 protocol, ..
-            }) => match protocol {},
+            }) => {
+                let _ = protocol;
+                unreachable!("DeniedUpgrade cannot negotiate an inbound protocol")
+            }
             ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
                 protocol, ..
-            }) => match protocol {},
+            }) => {
+                let _ = protocol;
+                unreachable!("DeniedUpgrade cannot negotiate an outbound protocol")
+            }
             ConnectionEvent::DialUpgradeError(DialUpgradeError { error, .. }) => match error {
                 StreamUpgradeError::Timeout => unreachable!(),
                 StreamUpgradeError::Apply(e) => match e {},
@@ -248,7 +353,22 @@ pub async fn run_discovery(
         )
         .map_err(io::Error::other)?;
 
-    run_swarm(swarm, data_dir, database, announce_rx, query_rx).await
+    let sync_config = SyncConfig::from_env()?;
+    println!(
+        "sync: pipeline depth={}, inbound chunk limit={}, payload budget={} bytes",
+        sync_config.pipeline_depth,
+        sync_config.max_inbound_chunks,
+        sync_config.max_payload_bytes()
+    );
+    run_swarm_with_config(
+        swarm,
+        data_dir,
+        database,
+        announce_rx,
+        query_rx,
+        sync_config,
+    )
+    .await
 }
 
 fn build_discovery_swarm(
@@ -313,20 +433,43 @@ fn build_discovery_swarm(
     Ok(swarm)
 }
 
+#[cfg(test)]
 async fn run_swarm(
+    swarm: Swarm<DiscoveryBehaviour>,
+    data_dir: PathBuf,
+    database: Database,
+    announce_rx: mpsc::UnboundedReceiver<FileChangeEvent>,
+    query_rx: mpsc::Receiver<P2pQuery>,
+) -> io::Result<()> {
+    run_swarm_with_config(
+        swarm,
+        data_dir,
+        database,
+        announce_rx,
+        query_rx,
+        SyncConfig::default(),
+    )
+    .await
+}
+
+async fn run_swarm_with_config(
     mut swarm: Swarm<DiscoveryBehaviour>,
     data_dir: PathBuf,
     database: Database,
     mut announce_rx: mpsc::UnboundedReceiver<FileChangeEvent>,
     mut query_rx: mpsc::Receiver<P2pQuery>,
+    sync_config: SyncConfig,
 ) -> io::Result<()> {
     let local_peer_id = *swarm.local_peer_id();
     let mut connected_peers = HashSet::new();
-    let mut sync_state = SyncState::new();
+    let mut sync_state = SyncState::with_config(sync_config);
     let mut peer_info: HashMap<PeerId, PeerConnectionInfo> = HashMap::new();
     let mut reconnect_interval = tokio::time::interval(Duration::from_secs(5));
     let mut background = tokio::task::JoinSet::new();
     let mut inbound_jobs = HashMap::new();
+    let mut inbound_chunk_jobs = HashSet::new();
+    let mut pending_chunk_requests = VecDeque::new();
+    let mut outbound_transfer_requests = HashMap::new();
 
     loop {
         tokio::select! {
@@ -334,6 +477,7 @@ async fn run_swarm(
                 match result {
                     Ok(BackgroundResult::Response { peer, request_id, channel, response }) => {
                         inbound_jobs.remove(&request_id);
+                        inbound_chunk_jobs.remove(&request_id);
                         match response {
                             Ok(response) => {
                                 let is_manifest = matches!(response, SyncResponse::Manifest(_));
@@ -345,8 +489,24 @@ async fn run_swarm(
                             }
                             Err(err) => eprintln!("sync: request preparation failed for {peer} ({request_id}): {err}"),
                         }
+                        start_queued_inbound_chunks(
+                            &mut pending_chunk_requests,
+                            &data_dir,
+                            &mut background,
+                            &mut inbound_jobs,
+                            &mut inbound_chunk_jobs,
+                            sync_config.max_inbound_chunks,
+                        );
                     }
                     Ok(BackgroundResult::Reconcile { peer, connection, remote, local }) => {
+                        start_queued_inbound_chunks(
+                            &mut pending_chunk_requests,
+                            &data_dir,
+                            &mut background,
+                            &mut inbound_jobs,
+                            &mut inbound_chunk_jobs,
+                            sync_config.max_inbound_chunks,
+                        );
                         if !peer_info.get(&peer).is_some_and(|info| info.addresses.contains_key(&connection)) {
                             continue;
                         }
@@ -360,17 +520,37 @@ async fn run_swarm(
                                     &data_dir, &database, &mut sync_state, peer, actions,
                                 ).await;
                                 for request in requests {
-                                    swarm.behaviour_mut().sync.send_request(&peer, request);
+                                    send_transfer_request(
+                                        &mut swarm,
+                                        &mut outbound_transfer_requests,
+                                        peer,
+                                        request,
+                                    );
                                 }
                             }
                             Err(err) => eprintln!("failed to read local manifest for reconciliation with {peer}: {err}"),
                         }
                     }
                     Err(err) => {
-                        inbound_jobs.retain(|_, (_, handle): &mut (PeerId, tokio::task::AbortHandle)| !handle.is_finished());
+                        inbound_jobs.retain(|request_id, (_, handle): &mut (PeerId, tokio::task::AbortHandle)| {
+                            if handle.is_finished() {
+                                inbound_chunk_jobs.remove(request_id);
+                                false
+                            } else {
+                                true
+                            }
+                        });
                         if !err.is_cancelled() {
                             eprintln!("sync: background task failed: {err}");
                         }
+                        start_queued_inbound_chunks(
+                            &mut pending_chunk_requests,
+                            &data_dir,
+                            &mut background,
+                            &mut inbound_jobs,
+                            &mut inbound_chunk_jobs,
+                            sync_config.max_inbound_chunks,
+                        );
                     }
                 }
             }
@@ -448,14 +628,46 @@ async fn run_swarm(
                                 inbound_jobs.insert(request_id, (peer, handle));
                             }
                             SyncRequest::FetchFileChunk { path, offset } => {
-                                let response = sync::handle_fetch_chunk(&data_dir, &path, offset).await;
-                                let _ = swarm.behaviour_mut().sync.send_response(channel, response);
+                                let request = PendingChunkRequest {
+                                    peer,
+                                    request_id,
+                                    channel,
+                                    path,
+                                    offset,
+                                };
+                                if inbound_chunk_jobs.len()
+                                    >= sync_config.max_inbound_chunks
+                                    || background.len() >= MAX_BACKGROUND_REQUESTS
+                                {
+                                    if pending_chunk_requests.len()
+                                        >= MAX_PENDING_CHUNK_REQUESTS
+                                    {
+                                        eprintln!(
+                                            "sync: pending chunk queue is full; dropping request from {peer}"
+                                        );
+                                    } else {
+                                        pending_chunk_requests.push_back(request);
+                                    }
+                                    continue;
+                                }
+                                spawn_inbound_chunk_request(
+                                    request,
+                                    &data_dir,
+                                    &mut background,
+                                    &mut inbound_jobs,
+                                    &mut inbound_chunk_jobs,
+                                );
                             }
                             SyncRequest::Event(event) => {
                                 let _ = swarm.behaviour_mut().sync.send_response(channel, SyncResponse::Ack);
                                 match sync::handle_incoming_event(&data_dir, &database, &mut sync_state, peer, event).await {
                                     Ok(Some(fetch_request)) => {
-                                        let _ = swarm.behaviour_mut().sync.send_request(&peer, fetch_request);
+                                        send_transfer_request(
+                                            &mut swarm,
+                                            &mut outbound_transfer_requests,
+                                            peer,
+                                            fetch_request,
+                                        );
                                     }
                                     Err(err) => {
                                         eprintln!("failed to apply incoming p2p event from {peer}: {err}");
@@ -464,7 +676,7 @@ async fn run_swarm(
                                 }
                             }
                         },
-                        request_response::Message::Response { response, .. } => match response {
+                        request_response::Message::Response { request_id, response, .. } => match response {
                             SyncResponse::Manifest(remote) => {
                                 if background.len() >= MAX_BACKGROUND_REQUESTS {
                                     eprintln!("sync: too many pending requests; cannot reconcile manifest from {peer}");
@@ -477,7 +689,16 @@ async fn run_swarm(
                                 });
                             }
                             SyncResponse::FileStart { path, total_size, checksum } => {
-                                if let Ok(Some(next_request)) = sync::handle_file_start(
+                                let transfer_path = path.clone();
+                                let Some((transfer_peer, expected_path)) =
+                                    outbound_transfer_requests.remove(&request_id)
+                                else {
+                                    continue;
+                                };
+                                if transfer_peer != peer || expected_path != path {
+                                    continue;
+                                }
+                                match sync::handle_file_start_window(
                                     &data_dir,
                                     &database,
                                     &mut sync_state,
@@ -486,12 +707,57 @@ async fn run_swarm(
                                     total_size,
                                     checksum,
                                 ).await {
-                                    // Send first chunk request
-                                    let _ = swarm.behaviour_mut().sync.send_request(&peer, next_request);
+                                    Ok(next_requests) => {
+                                        if !sync_state.is_pending(peer, &transfer_path) {
+                                            clear_transfer_requests(
+                                                &mut outbound_transfer_requests,
+                                                peer,
+                                                Some(transfer_path.as_str()),
+                                            );
+                                        }
+                                        for next_request in next_requests {
+                                            send_transfer_request(
+                                                &mut swarm,
+                                                &mut outbound_transfer_requests,
+                                                peer,
+                                                next_request,
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "sync: failed to initialize transfer for {transfer_path}: {err}"
+                                        );
+                                        clear_transfer_requests(
+                                            &mut outbound_transfer_requests,
+                                            peer,
+                                            Some(transfer_path.as_str()),
+                                        );
+                                        if let Some(retry_request) = sync_state.retry_current()
+                                            && let Some(transfer_peer) =
+                                                sync_state.current_transfer_peer()
+                                        {
+                                            send_transfer_request(
+                                                &mut swarm,
+                                                &mut outbound_transfer_requests,
+                                                transfer_peer,
+                                                retry_request,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             SyncResponse::FileChunk { path, data, offset, is_last } => {
-                                if let Ok(Some(next_request)) = sync::handle_file_chunk(
+                                let transfer_path = path.clone();
+                                let Some((transfer_peer, expected_path)) =
+                                    outbound_transfer_requests.remove(&request_id)
+                                else {
+                                    continue;
+                                };
+                                if transfer_peer != peer || expected_path != path {
+                                    continue;
+                                }
+                                match sync::handle_file_chunk_window(
                                     &data_dir,
                                     &database,
                                     &mut sync_state,
@@ -500,14 +766,73 @@ async fn run_swarm(
                                     offset,
                                     is_last,
                                 ).await {
-                                    // Send next chunk request or next file request
-                                    let _ = swarm.behaviour_mut().sync.send_request(&peer, next_request);
+                                    Ok(next_requests) => {
+                                        for next_request in next_requests {
+                                            if matches!(&next_request, SyncRequest::FetchFile { .. }) {
+                                                clear_transfer_requests(
+                                                    &mut outbound_transfer_requests,
+                                                    peer,
+                                                    Some(transfer_path.as_str()),
+                                                );
+                                            }
+                                            send_transfer_request(
+                                                &mut swarm,
+                                                &mut outbound_transfer_requests,
+                                                sync_state
+                                                    .current_transfer_peer()
+                                                    .unwrap_or(peer),
+                                                next_request,
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "sync: failed to write chunk for {transfer_path} at offset {offset}: {err}"
+                                        );
+                                        clear_transfer_requests(
+                                            &mut outbound_transfer_requests,
+                                            peer,
+                                            Some(transfer_path.as_str()),
+                                        );
+                                        if let Some(retry_request) = sync_state.retry_current()
+                                            && let Some(transfer_peer) =
+                                                sync_state.current_transfer_peer()
+                                        {
+                                            send_transfer_request(
+                                                &mut swarm,
+                                                &mut outbound_transfer_requests,
+                                                transfer_peer,
+                                                retry_request,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             SyncResponse::NotFound { path } => {
-                                if let Some(next_request) = sync::handle_not_found(&mut sync_state, peer, &path).await {
-                                    // Send next fetch request if queued
-                                    let _ = swarm.behaviour_mut().sync.send_request(&peer, next_request);
+                                let Some((transfer_peer, transfer_path)) =
+                                    outbound_transfer_requests.remove(&request_id)
+                                else {
+                                    continue;
+                                };
+                                if transfer_peer != peer || transfer_path != path {
+                                    continue;
+                                }
+                                clear_transfer_requests(
+                                    &mut outbound_transfer_requests,
+                                    peer,
+                                    Some(path.as_str()),
+                                );
+                                if let Some(next_request) =
+                                    sync::handle_not_found(&mut sync_state, peer, &path).await
+                                    && let Some(transfer_peer) =
+                                        sync_state.current_transfer_peer()
+                                {
+                                    send_transfer_request(
+                                        &mut swarm,
+                                        &mut outbound_transfer_requests,
+                                        transfer_peer,
+                                        next_request,
+                                    );
                                 }
                             }
                             SyncResponse::Ack => {
@@ -522,12 +847,30 @@ async fn run_swarm(
                         ..
                     })) => {
                         eprintln!("sync request to {peer} failed (id={request_id}): {error}");
+                        let Some((transfer_peer, transfer_path)) =
+                            outbound_transfer_requests.remove(&request_id)
+                        else {
+                            continue;
+                        };
+                        if transfer_peer != peer {
+                            continue;
+                        }
+                        clear_transfer_requests(
+                            &mut outbound_transfer_requests,
+                            peer,
+                            Some(transfer_path.as_str()),
+                        );
                         if swarm.is_connected(&peer)
                             && sync_state.current_transfer_peer() == Some(peer)
                             && let Some(retry_request) = sync_state.retry_current()
                             && let Some(transfer_peer) = sync_state.current_transfer_peer()
                         {
-                            swarm.behaviour_mut().sync.send_request(&transfer_peer, retry_request);
+                            send_transfer_request(
+                                &mut swarm,
+                                &mut outbound_transfer_requests,
+                                transfer_peer,
+                                retry_request,
+                            );
                         }
                     }
                     SwarmEvent::Behaviour(DiscoveryBehaviourEvent::Sync(request_response::Event::InboundFailure {
@@ -539,7 +882,17 @@ async fn run_swarm(
                         if let Some((_, handle)) = inbound_jobs.remove(&request_id) {
                             handle.abort();
                         }
+                        inbound_chunk_jobs.remove(&request_id);
+                        pending_chunk_requests.retain(|request| request.request_id != request_id);
                         eprintln!("inbound sync request from {peer} failed: {error}");
+                        start_queued_inbound_chunks(
+                            &mut pending_chunk_requests,
+                            &data_dir,
+                            &mut background,
+                            &mut inbound_jobs,
+                            &mut inbound_chunk_jobs,
+                            sync_config.max_inbound_chunks,
+                        );
                     }
                     SwarmEvent::Behaviour(DiscoveryBehaviourEvent::Sync(request_response::Event::ResponseSent { .. })) => {},
                     SwarmEvent::ConnectionClosed {
@@ -550,18 +903,30 @@ async fn run_swarm(
                         ..
                     } => {
                         if untrack_connection(&mut connected_peers, &mut peer_info, peer_id, connection_id, num_established) {
-                            inbound_jobs.retain(|_, (peer, handle)| {
+                            clear_transfer_requests(
+                                &mut outbound_transfer_requests,
+                                peer_id,
+                                None,
+                            );
+                            inbound_jobs.retain(|request_id, (peer, handle)| {
                                 if *peer == peer_id {
+                                    inbound_chunk_jobs.remove(request_id);
                                     handle.abort();
                                     false
                                 } else {
                                     true
                                 }
                             });
+                            pending_chunk_requests.retain(|request| request.peer != peer_id);
                             match sync_state.cancel_peer(peer_id).await {
                                 Ok(Some(request)) => {
                                     if let Some(transfer_peer) = sync_state.current_transfer_peer() {
-                                        swarm.behaviour_mut().sync.send_request(&transfer_peer, request);
+                                        send_transfer_request(
+                                            &mut swarm,
+                                            &mut outbound_transfer_requests,
+                                            transfer_peer,
+                                            request,
+                                        );
                                     } else {
                                         eprintln!("sync: canceled peer {peer_id} but next transfer is missing");
                                     }
@@ -632,6 +997,10 @@ async fn run_swarm(
                             progress_bytes: t.progress_bytes,
                             total_bytes: t.total_bytes,
                             username: t.username,
+                            pending_chunks: t.pending_chunks,
+                            pipeline_depth: t.pipeline_depth,
+                            retry_count: t.retry_count,
+                            throughput_bytes_per_sec: t.throughput_bytes_per_sec,
                         });
                         let status = P2pStatus {
                             is_syncing: sync_state.is_busy(),
