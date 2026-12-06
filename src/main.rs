@@ -43,6 +43,7 @@ async fn run() -> std::io::Result<()> {
         )
     })?;
 
+    webdav::ensure_data_dir(dir).await?;
     let database = db::Database::open(sqlite_dir, dir).await?;
     let (p2p_handle, p2p_rx) = sync::P2pHandle::channel();
     let (p2p_query_tx, p2p_query_rx) = tokio::sync::mpsc::channel(32);

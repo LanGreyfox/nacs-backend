@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - Unreleased
+
+### Changed
+
+- Serve paginated file listings from an indexed SQLite view, with background
+  filesystem reconciliation and incremental event updates. The REST response
+  format and pagination rules remain unchanged.
+- Wait for the first complete file index before serving file listings; external
+  filesystem changes are reflected after background reconciliation.
+
 ## [0.1.3] - 2026-12-05
 
 ### Added

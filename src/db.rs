@@ -1,10 +1,10 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -112,11 +112,15 @@ struct ResourceRow {
 #[derive(Clone, Debug)]
 pub struct Database {
     tx: mpsc::UnboundedSender<Command>,
+    index: Arc<OnceLock<crate::file_index::FileIndex>>,
+    db_path: PathBuf,
+    data_dir: PathBuf,
 }
 
 enum Command {
     Record(EventEnvelope),
     Manifest(oneshot::Sender<Result<Manifest, String>>),
+    Barrier(oneshot::Sender<()>),
 }
 
 impl Database {
@@ -129,10 +133,17 @@ impl Database {
         let (tx, rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
 
-        thread::spawn(move || run_worker(db_path, data_dir, rx, ready_tx));
+        let worker_db_path = db_path.clone();
+        let worker_data_dir = data_dir.clone();
+        thread::spawn(move || run_worker(worker_db_path, worker_data_dir, rx, ready_tx));
 
         match ready_rx.await {
-            Ok(Ok(())) => Ok(Self { tx }),
+            Ok(Ok(())) => Ok(Self {
+                tx,
+                index: Arc::new(OnceLock::new()),
+                db_path,
+                data_dir,
+            }),
             Ok(Err(err)) => Err(io::Error::other(err)),
             Err(_) => Err(io::Error::other("sqlite worker failed to initialize")),
         }
@@ -156,6 +167,27 @@ impl Database {
             Ok(Err(err)) => Err(io::Error::other(err)),
             Err(_) => Err(io::Error::other("sqlite worker dropped manifest request")),
         }
+    }
+
+    pub(crate) async fn files(
+        &self,
+        limit: usize,
+        offset: usize,
+        kind: String,
+        prefix: String,
+    ) -> io::Result<crate::file_index::FilePage> {
+        if self.index.get().is_none() {
+            let (tx, rx) = oneshot::channel();
+            self.tx
+                .send(Command::Barrier(tx))
+                .map_err(|_| io::Error::other("sqlite worker has shut down"))?;
+            rx.await
+                .map_err(|_| io::Error::other("sqlite worker dropped index barrier"))?;
+        }
+        let index = self.index.get_or_init(|| {
+            crate::file_index::FileIndex::start(self.db_path.clone(), self.data_dir.clone())
+        });
+        index.page(limit, offset, kind, prefix).await
     }
 }
 
@@ -193,6 +225,9 @@ fn run_worker(
                 }
                 let result = build_manifest(&conn, &data_dir).map_err(|err| err.to_string());
                 let _ = reply_tx.send(result);
+            }
+            Command::Barrier(reply_tx) => {
+                let _ = reply_tx.send(());
             }
         }
     }
@@ -265,50 +300,112 @@ fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_events_current_folder ON events(current_folder);
         CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at);
         CREATE INDEX IF NOT EXISTS idx_events_event_type ON events(event_type);
+        CREATE TABLE IF NOT EXISTS api_resources (
+            resource_path TEXT PRIMARY KEY,
+            resource_kind TEXT NOT NULL,
+            checksum TEXT,
+            size INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_api_resources_kind_path
+            ON api_resources(resource_kind, resource_path);
+        CREATE TABLE IF NOT EXISTS api_tombstones (
+            resource_path TEXT PRIMARY KEY,
+            deleted_at TEXT NOT NULL
+        ) WITHOUT ROWID;
         "#,
     )
 }
 
 fn build_manifest(conn: &Connection, data_dir: &Path) -> rusqlite::Result<Manifest> {
+    build_manifest_inner(conn, data_dir, None).map_err(|err| match err {
+        ManifestError::Sql(err) => err,
+        ManifestError::Io(err) => rusqlite::Error::ToSqlConversionFailure(Box::new(err)),
+    })
+}
+
+#[derive(Debug)]
+pub(crate) enum ManifestError {
+    Sql(rusqlite::Error),
+    Io(io::Error),
+}
+
+impl From<rusqlite::Error> for ManifestError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sql(err)
+    }
+}
+
+impl std::fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sql(err) => err.fmt(f),
+            Self::Io(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+pub(crate) fn build_index_manifest(
+    conn: &Connection,
+    data_dir: &Path,
+    cache: &HashMap<String, ManifestEntry>,
+) -> Result<Manifest, ManifestError> {
+    build_manifest_inner(conn, data_dir, Some(cache))
+}
+
+fn build_manifest_inner(
+    conn: &Connection,
+    data_dir: &Path,
+    cache: Option<&HashMap<String, ManifestEntry>>,
+) -> Result<Manifest, ManifestError> {
     let mut resources_stmt = conn.prepare(
         r#"
         SELECT resource_path, resource_kind, checksum, updated_at
         FROM resources
         "#,
     )?;
-    let mut resources: Vec<ManifestEntry> = resources_stmt
-        .query_map([], |row| {
-            let resource_path: String = row.get(0)?;
-            let resource_kind: String = row.get(1)?;
-            let checksum: Option<String> = row.get(2)?;
-            let updated_at: String = row.get(3)?;
-            Ok((resource_path, resource_kind, checksum, updated_at))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter_map(|(resource_path, resource_kind, checksum, updated_at)| {
-            let size = if resource_kind == "folder" {
-                0
-            } else {
-                file_size(data_dir, &resource_path).ok()?
-            };
-            Some(ManifestEntry {
-                resource_path,
-                resource_kind,
-                checksum,
-                size,
-                updated_at,
-            })
-        })
-        .collect();
+    let rows = resources_stmt.query_map([], |row| {
+        let resource_path: String = row.get(0)?;
+        let resource_kind: String = row.get(1)?;
+        let checksum: Option<String> = row.get(2)?;
+        let updated_at: String = row.get(3)?;
+        Ok((resource_path, resource_kind, checksum, updated_at))
+    })?;
+    let mut resources = Vec::new();
+    for row in rows {
+        let (resource_path, resource_kind, checksum, updated_at) = row?;
+        let size = if resource_kind == "folder" {
+            0
+        } else {
+            match file_size(data_dir, &resource_path) {
+                Ok(size) => size,
+                Err(err) if cache.is_some() && err.kind() != io::ErrorKind::NotFound => {
+                    return Err(ManifestError::Io(err));
+                }
+                Err(_) => continue,
+            }
+        };
+        resources.push(ManifestEntry {
+            resource_path,
+            resource_kind,
+            checksum,
+            size,
+            updated_at,
+        });
+    }
 
     let mut seen_paths = resources
         .iter()
         .map(|entry| entry.resource_path.clone())
         .collect::<HashSet<_>>();
-    scan_data_dir(data_dir, data_dir, &mut resources, &mut seen_paths).unwrap_or_else(|err| {
+    if let Err(err) = scan_data_dir(data_dir, data_dir, &mut resources, &mut seen_paths, cache) {
+        if cache.is_some() {
+            return Err(ManifestError::Io(err));
+        }
         eprintln!("failed to scan data directory for manifest reconciliation: {err}");
-    });
+    }
 
     let mut tombstones_stmt = conn.prepare(
         r#"
@@ -334,7 +431,7 @@ fn build_manifest(conn: &Connection, data_dir: &Path) -> rusqlite::Result<Manife
     })
 }
 
-fn file_size(data_dir: &Path, webdav_path: &str) -> io::Result<u64> {
+pub(crate) fn file_size(data_dir: &Path, webdav_path: &str) -> io::Result<u64> {
     let decoded = percent_decode_lossy(webdav_path);
     let rel = decoded.trim_start_matches('/');
     let metadata = fs::metadata(data_dir.join(rel))?;
@@ -381,6 +478,7 @@ fn scan_data_dir(
     current_dir: &Path,
     resources: &mut Vec<ManifestEntry>,
     seen_paths: &mut HashSet<String>,
+    cache: Option<&HashMap<String, ManifestEntry>>,
 ) -> io::Result<()> {
     if is_sync_temp_path(current_dir) {
         return Ok(());
@@ -409,17 +507,28 @@ fn scan_data_dir(
             if path == current_dir {
                 continue;
             }
-            scan_data_dir(data_dir, &path, resources, seen_paths)?;
+            scan_data_dir(data_dir, &path, resources, seen_paths, cache)?;
         }
     } else if metadata.is_file() && seen_paths.insert(resource_path.clone()) {
-        let (checksum, size) =
-            file_checksum_and_size(data_dir, &resource_path)?.unwrap_or_default();
+        let updated_at = updated_at_for_path(current_dir);
+        let cached = cache
+            .and_then(|entries| entries.get(&resource_path))
+            .filter(|entry| {
+                entry.updated_at == updated_at
+                    && entry.size == metadata.len()
+                    && entry.checksum.is_some()
+            });
+        let (checksum, size) = if let Some(entry) = cached {
+            (entry.checksum.clone().unwrap_or_default(), entry.size)
+        } else {
+            file_checksum_and_size(data_dir, &resource_path)?.unwrap_or_default()
+        };
         resources.push(ManifestEntry {
             resource_path: resource_path.clone(),
             resource_kind: "file".to_string(),
             checksum: Some(checksum),
             size,
-            updated_at: updated_at_for_path(current_dir),
+            updated_at,
         });
     }
 
@@ -609,6 +718,7 @@ fn apply_event(
         ],
     )?;
 
+    crate::file_index::apply_event(&tx, data_dir, &source_path, destination_path.as_deref())?;
     tx.commit()
 }
 

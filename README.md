@@ -16,6 +16,7 @@ transfers file contents using **serial chunked pull-based requests** (one file a
 - `src/api.rs` — REST monitoring API for health, sync status, peers, and file manifests
 - `src/webdav.rs` — WebDAV request handling, auth, and event mapping
 - `src/db.rs` — SQLite persistence layer and background worker
+- `src/file_index.rs` — indexed REST file listing and background reconciliation
 - `src/p2p.rs` — libp2p discovery, heartbeat, and peer connection lifecycle
 - `src/sync.rs` — P2P file replication protocol, manifest diffing, and **serial chunked transfers**
 - `tests/webdav_tests.rs` — WebDAV helper tests
@@ -87,6 +88,27 @@ The `/health` route is public. All other API routes require Basic Auth.
 - `GET /api/v1/status` — exposes current sync status and active transfer details.
 - `GET /api/v1/peers` — lists connected peers with pagination support (`limit`, `offset`).
 - `GET /api/v1/files` — lists the current manifest and tombstones with optional filters (`limit`, `offset`, `kind`, `path_prefix`).
+
+The files endpoint retains its existing response format and pagination rules:
+resources come first, followed by tombstones; `kind` filters only resources.
+It reads an indexed SQLite view instead of scanning the file tree per request.
+The first request after startup waits for a complete initial scan. WebDAV and
+P2P events update affected entries as they are recorded; a background scan
+reconciles external filesystem changes every 60 seconds after the preceding
+scan finishes. Directory-level changes may therefore take until reconciliation
+to appear in full. Checksums for externally discovered files are reused when
+their size and modification time are unchanged.
+
+An initial scan failure is logged and returns HTTP 500; a later failure is
+logged and leaves the last complete view available until a retry succeeds.
+The P2P manifest still uses its existing scan and reconciliation path.
+
+For a manual baseline, `cargo test --release --test api_tests
+benchmark_large_file_listing -- --ignored --nocapture` creates 100,000 empty
+files in the system temporary directory and reports initial scan and warm page
+latencies. Run representative additional tests on the target Pi and storage:
+the benchmark does not include network, concurrent writes, large file contents,
+or a persistent SD-card workload.
 
 Example responses:
 
