@@ -335,8 +335,55 @@ pub async fn run_discovery(
     announce_rx: mpsc::UnboundedReceiver<FileChangeEvent>,
     query_rx: mpsc::Receiver<P2pQuery>,
 ) -> io::Result<()> {
+    let sync_config = SyncConfig::from_env()?;
+    run_discovery_inner(
+        base_dir,
+        data_dir,
+        database,
+        announce_rx,
+        query_rx,
+        sync_config,
+        (configured_peer_port()?, None),
+    )
+    .await
+}
+
+pub async fn run_discovery_with_config(
+    base_dir: impl AsRef<Path>,
+    data_dir: impl AsRef<Path>,
+    database: Database,
+    announce_rx: mpsc::UnboundedReceiver<FileChangeEvent>,
+    query_rx: mpsc::Receiver<P2pQuery>,
+    config: crate::config::RuntimeConfig,
+) -> io::Result<()> {
+    let updates = config.subscribe();
+    let sync_config = updates.borrow().sync;
+    run_discovery_inner(
+        base_dir,
+        data_dir,
+        database,
+        announce_rx,
+        query_rx,
+        sync_config,
+        (config.p2p_port(), Some(updates)),
+    )
+    .await
+}
+
+async fn run_discovery_inner(
+    base_dir: impl AsRef<Path>,
+    data_dir: impl AsRef<Path>,
+    database: Database,
+    announce_rx: mpsc::UnboundedReceiver<FileChangeEvent>,
+    query_rx: mpsc::Receiver<P2pQuery>,
+    sync_config: SyncConfig,
+    listener: (
+        u16,
+        Option<tokio::sync::watch::Receiver<crate::config::Snapshot>>,
+    ),
+) -> io::Result<()> {
+    let (listen_port, updates) = listener;
     let data_dir = data_dir.as_ref().to_path_buf();
-    let listen_port = configured_peer_port()?;
     let key_path = key_path(base_dir.as_ref(), listen_port);
     let local_key = load_or_create_identity(&key_path).await?;
     let local_peer_id = PeerId::from(local_key.public());
@@ -353,7 +400,6 @@ pub async fn run_discovery(
         )
         .map_err(io::Error::other)?;
 
-    let sync_config = SyncConfig::from_env()?;
     println!(
         "sync: pipeline depth={}, inbound chunk limit={}, payload budget={} bytes",
         sync_config.pipeline_depth,
@@ -367,6 +413,7 @@ pub async fn run_discovery(
         announce_rx,
         query_rx,
         sync_config,
+        updates,
     )
     .await
 }
@@ -448,6 +495,7 @@ async fn run_swarm(
         announce_rx,
         query_rx,
         SyncConfig::default(),
+        None,
     )
     .await
 }
@@ -458,7 +506,8 @@ async fn run_swarm_with_config(
     database: Database,
     mut announce_rx: mpsc::UnboundedReceiver<FileChangeEvent>,
     mut query_rx: mpsc::Receiver<P2pQuery>,
-    sync_config: SyncConfig,
+    mut sync_config: SyncConfig,
+    mut updates: Option<tokio::sync::watch::Receiver<crate::config::Snapshot>>,
 ) -> io::Result<()> {
     let local_peer_id = *swarm.local_peer_id();
     let mut connected_peers = HashSet::new();
@@ -473,7 +522,34 @@ async fn run_swarm_with_config(
 
     loop {
         tokio::select! {
+            changed = async {
+                match &mut updates {
+                    Some(receiver) => receiver.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_ok() {
+                    if let Some(receiver) = &mut updates {
+                        sync_config = receiver.borrow_and_update().sync;
+                        sync_state.update_config(sync_config);
+                        start_queued_inbound_chunks(
+                            &mut pending_chunk_requests,
+                            &data_dir,
+                            &mut background,
+                            &mut inbound_jobs,
+                            &mut inbound_chunk_jobs,
+                            sync_config.max_inbound_chunks,
+                        );
+                    }
+                } else {
+                    updates = None;
+                }
+            }
             Some(result) = background.join_next(), if !background.is_empty() => {
+                if let Some(receiver) = &updates {
+                    sync_config = receiver.borrow().sync;
+                    sync_state.update_config(sync_config);
+                }
                 match result {
                     Ok(BackgroundResult::Response { peer, request_id, channel, response }) => {
                         inbound_jobs.remove(&request_id);
@@ -563,6 +639,10 @@ async fn run_swarm_with_config(
                 }
             }
             event = swarm.select_next_some() => {
+                if let Some(receiver) = &updates {
+                    sync_config = receiver.borrow().sync;
+                    sync_state.update_config(sync_config);
+                }
                 match event {
                     SwarmEvent::NewListenAddr { address, .. } => {
                         println!("p2p listening on {address}");
@@ -1109,7 +1189,7 @@ fn key_path(base_dir: &Path, listen_port: u16) -> PathBuf {
     }
 }
 
-fn configured_peer_port() -> io::Result<u16> {
+pub fn configured_peer_port() -> io::Result<u16> {
     match std::env::var("P2P_PORT") {
         Ok(raw) => raw.parse::<u16>().map_err(|_| {
             io::Error::new(

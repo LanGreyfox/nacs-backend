@@ -5,7 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::auth::{build_unauthorized_response, is_authorized, parse_basic_credentials};
+use crate::auth::{build_unauthorized_response, parse_basic_credentials};
+use crate::config::RuntimeConfig;
 use crate::db::{Database, EventEnvelope, EventKind, async_file_checksum_and_size};
 use crate::sync::{FileChangeEvent, P2pHandle};
 use dav_server::{DavHandler, fakels::FakeLs, localfs::LocalFs};
@@ -344,10 +345,31 @@ pub async fn run_server(
     database: Database,
     p2p: P2pHandle,
 ) -> io::Result<()> {
-    ensure_data_dir(dir.as_ref()).await?;
-    // Read credentials from environment
     let username = required_env_var("WEBDAV_USER")?;
     let password = required_env_var("WEBDAV_PASS")?;
+    let config = RuntimeConfig::new(
+        username,
+        password,
+        PathBuf::from("./web"),
+        crate::sync::SyncConfig::default(),
+        addr.ip().to_string(),
+        addr.port(),
+        "127.0.0.1".to_string(),
+        3000,
+        4001,
+    )
+    .await?;
+    run_server_with_config(addr, dir, database, p2p, config).await
+}
+
+pub async fn run_server_with_config(
+    addr: SocketAddr,
+    dir: impl AsRef<Path>,
+    database: Database,
+    p2p: P2pHandle,
+    config: RuntimeConfig,
+) -> io::Result<()> {
+    ensure_data_dir(dir.as_ref()).await?;
     let data_dir = dir.as_ref().to_path_buf();
 
     let dav_server = build_handler(dir.as_ref());
@@ -364,8 +386,7 @@ pub async fn run_server(
         let p2p = p2p.clone();
         let data_dir = data_dir.clone();
         let event_tx = event_tx.clone();
-        let username = username.clone();
-        let password = password.clone();
+        let config = config.clone();
         let io = TokioIo::new(stream);
 
         tokio::task::spawn(async move {
@@ -375,8 +396,7 @@ pub async fn run_server(
                     service_fn({
                         move |req| {
                             let dav_server = dav_server.clone();
-                            let username = username.clone();
-                            let password = password.clone();
+                            let config = config.clone();
                             let database = database.clone();
                             let p2p = p2p.clone();
                             let data_dir = data_dir.clone();
@@ -396,9 +416,15 @@ pub async fn run_server(
                                     .and_then(|v| v.to_str().ok())
                                     .map(normalize_destination);
 
-                                let authorized = is_authorized(req.headers(), &username, &password, &method);
-
-                                if !authorized {
+                                let username = match config.authorize(req.headers(), &method).await {
+                                    Ok(Some(username)) => username,
+                                    Err(err) => {
+                                        eprintln!("WebDAV authentication unavailable: {err:?}");
+                                        return Ok::<_, Infallible>(hyper::Response::builder()
+                                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                                            .body(dav_server::body::Body::empty()).unwrap());
+                                    }
+                                    Ok(None) => {
                                     let auth_reason = match req
                                         .headers()
                                         .get(AUTHORIZATION)
@@ -416,8 +442,9 @@ pub async fn run_server(
                                     );
 
                                     let resp = build_unauthorized_response(&method);
-                                    return Ok::<_, Infallible>(resp);
-                                }
+                                        return Ok::<_, Infallible>(resp);
+                                    }
+                                };
 
                                 let response = dav_server.handle(req).await;
                                 let status = response.status();

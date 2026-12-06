@@ -250,6 +250,10 @@ impl SyncState {
         }
     }
 
+    pub fn update_config(&mut self, config: SyncConfig) {
+        self.config = config;
+    }
+
     /// Returns true if a transfer is currently in progress.
     pub fn is_busy(&self) -> bool {
         self.current_transfer.is_some()
@@ -561,11 +565,9 @@ impl SyncState {
         transfer.buffered_chunks.clear();
         transfer.file = Some(async_file);
         transfer.started_at = Instant::now();
-        transfer.pipeline_depth = if total_size > LARGE_FILE_THRESHOLD {
-            self.config.pipeline_depth
-        } else {
-            1
-        };
+        if total_size <= LARGE_FILE_THRESHOLD {
+            transfer.pipeline_depth = 1;
+        }
 
         println!(
             "sync: file start {} ({} bytes), pipeline depth {}",

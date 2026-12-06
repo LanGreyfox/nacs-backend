@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- Authenticated runtime configuration endpoints for credentials, the web UI
+  directory and P2P sync limits, with revision-based conflict detection.
+
+### Changed
+
+- Share runtime credentials between WebDAV and the REST API and keep an
+  Argon2id password hash in memory. Configuration updates are not persisted.
+- Listener addresses and ports remain startup-only; running transfers retain
+  their pipeline depth when the setting changes.
+
 ## [0.1.3] - 2026-12-05
 
 ### Added

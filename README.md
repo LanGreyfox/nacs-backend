@@ -14,6 +14,7 @@ transfers file contents using **serial chunked pull-based requests** (one file a
 
 - `src/main.rs` — binary entry point and startup wiring
 - `src/api.rs` — REST monitoring API for health, sync status, peers, and file manifests
+- `src/config.rs` — shared in-memory runtime configuration and password verification
 - `src/webdav.rs` — WebDAV request handling, auth, and event mapping
 - `src/db.rs` — SQLite persistence layer and background worker
 - `src/p2p.rs` — libp2p discovery, heartbeat, and peer connection lifecycle
@@ -48,6 +49,13 @@ You can override host and port with environment variables:
   (default: `2`, allowed: `1..=4`)
 - `WEB_DIR` — directory containing the static web UI (default: `./web`)
 
+Listener hosts and ports are read at startup and cannot be changed through the
+API. `WEB_DIR`, the two sync limits, and the credentials can be changed at
+runtime as described below. Changes are held in memory only, not in SQLite or
+the process environment, and are lost on restart. The P2P identity remains
+selected by the startup port; changing that port for a later startup can
+select a different identity.
+
 **Sync configuration:**
 - Chunk size: **1 MiB** (1048576 bytes) — hardcoded in `sync.rs`, not configurable via env var
 - Serial mode: **always enabled** — one file transfer at a time globally, FIFO queue
@@ -65,6 +73,14 @@ This server enforces HTTP Basic Authentication for WebDAV requests. Credentials 
 - `WEBDAV_PASS` — password
 
 The server expects these variables to be set; it exits with an error if either is missing.
+The password is hashed in memory using Argon2id with a random salt. Basic Auth
+still sends the password on every request: use a trusted TLS-terminating reverse
+proxy for access beyond loopback. Environment variables supplied at startup may
+remain visible through the operating system or deployment tooling.
+Argon2id uses 19 MiB, two iterations and one lane per verification. At most two
+hash operations run concurrently, with up to 32 running or waiting and a
+30-second wait limit; overload is reported as `503`. Verify the cost on the
+target device before deployment.
 
 The server allows unauthenticated `OPTIONS` requests, while all other WebDAV methods require Basic Authentication.
 
@@ -87,13 +103,78 @@ The `/health` route is public. All other API routes require Basic Auth.
 - `GET /api/v1/status` — exposes current sync status and active transfer details.
 - `GET /api/v1/peers` — lists connected peers with pagination support (`limit`, `offset`).
 - `GET /api/v1/files` — lists the current manifest and tombstones with optional filters (`limit`, `offset`, `kind`, `path_prefix`).
+- `GET /api/v1/config` — returns the current non-secret configuration and revision.
+- `PATCH /api/v1/config` — applies a partial configuration update.
+
+### Runtime configuration API
+
+Both configuration endpoints require the same Basic Auth as WebDAV. A
+successful password or username change applies to subsequent requests on both
+services, including existing connections. The password and its hash are never
+returned. Requests authenticated before a rotation may still complete.
+
+Example `GET /api/v1/config` response (listener values are read-only):
+
+```json
+{
+  "revision": 1,
+  "WEBDAV_USER": "example-user",
+  "WEB_DIR": "./web",
+  "web_enabled": true,
+  "P2P_SYNC_PIPELINE_DEPTH": 2,
+  "P2P_SYNC_MAX_INBOUND_CHUNKS": 2,
+  "read_only": {
+    "WEBDAV_HOST": "127.0.0.1",
+    "WEBDAV_PORT": 4918,
+    "API_HOST": "127.0.0.1",
+    "API_PORT": 3000,
+    "P2P_PORT": 4001
+  }
+}
+```
+
+Send a nonempty `changes` object and the revision returned by GET. For example:
+
+```json
+{
+  "revision": 1,
+  "changes": {
+    "WEBDAV_USER": "new-user",
+    "WEBDAV_PASS": "example-new-password",
+    "P2P_SYNC_PIPELINE_DEPTH": 3,
+    "P2P_SYNC_MAX_INBOUND_CHUNKS": 3,
+    "WEB_DIR": "./new-web"
+  }
+}
+```
+
+`PATCH` returns the updated GET-shaped response with a new revision. Username
+and password must be nonempty; usernames cannot contain `:`. A changed
+`WEB_DIR` must contain a readable `index.html`; its files are publicly served.
+Both sync limits must be between 1 and 4. A new pipeline depth applies to
+transfers started after the update. When the inbound limit is lowered, existing
+jobs finish before more are started.
+
+Invalid, unknown or read-only fields reject the entire update with `400`;
+stale revisions return `409`. Authentication failures return `401`; requests
+from disallowed origins return `403`; missing JSON content type returns `415`;
+oversized bodies return `413`; and authentication resource exhaustion or an
+unavailable P2P worker for a sync change returns `503`. Errors have the form
+`{"error":"revision conflict"}`.
+
+`PATCH` accepts `application/json` only. Browser requests with an Origin must
+be same-origin and supply `Sec-Fetch-Site: same-origin`; cross-origin browser
+requests are rejected even though monitoring endpoints retain their existing
+CORS behavior. Non-browser clients without Origin may authenticate normally.
+When using a reverse proxy, preserve the public Host header. Avoid logging
+Authorization headers or request bodies in the proxy.
 
 Example responses:
 
 ```json
 {
   "status": "ok",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "uptime_seconds": 123
 }
 ```
@@ -265,7 +346,7 @@ Linux Dolphin example URL:
 
 ## Notes
 
-- The Basic Auth header is parsed as standard HTTP Basic Auth (`Authorization: Basic <base64(user:pass)>`) and then compared to `WEBDAV_USER`/`WEBDAV_PASS`.
+- The Basic Auth header is parsed as standard HTTP Basic Auth (`Authorization: Basic <base64(user:pass)>`); the password is verified against the in-memory Argon2id hash.
 - SQLite writes are handled by a dedicated background worker, so the WebDAV request path stays responsive.
 - Checksum values are computed for files and stored in the database.
 - P2P sync currently replicates file and folder state by exchanging manifests and pulling content only when needed, using **serial chunked transfers (1 MiB chunks, one file at a time)**.

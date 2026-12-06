@@ -4,7 +4,7 @@
 | Attribute | Value |
 |-----------|-------|
 | **Language** | Rust |
-| **Version** | 0.1.1 (see CHANGELOG.md; Cargo.toml still declares 0.1.0) |
+| **Version** | 0.2.0 (see CHANGELOG.md) |
 | **Primary Function** | WebDAV server with P2P discovery, file sync, and a monitoring REST API based on `dav-server`, `libp2p`, and `axum` |
 
 ---
@@ -15,6 +15,7 @@
 │   ├── main.rs              # Binary entry point and startup wiring
 │   ├── api.rs               # REST monitoring API: health, sync status, peers, and file manifest endpoints
 │   ├── auth.rs              # Shared HTTP Basic Auth parsing/validation (WebDAV + REST API)
+│   ├── config.rs            # Shared in-memory runtime configuration and Argon2id verification
 │   ├── db.rs                # SQLite persistence layer and background worker
 │   ├── webdav.rs            # WebDAV server implementation and semantic FileEvent classification
 │   ├── p2p.rs               # P2P peer discovery with libp2p and mDNS
@@ -31,7 +32,7 @@
 ├── Cargo.lock               # Pinned dependency lockfile
 ├── AGENTS.md                # Agent project information ✅
 ├── README.md                # User-facing project documentation
-├── CHANGELOG.md             # Keep a Changelog history (0.1.0 / 0.1.1)
+├── CHANGELOG.md             # Keep a Changelog history
 ├── .github/workflows/ci.yml # CI: fmt check, clippy -D warnings, release build, cargo test --all
 ├── data/                    # WebDAV storage directory (auto-created)
 ├── sqlite/                  # SQLite storage directory (auto-created)
@@ -49,7 +50,8 @@
 | `hyper` / `hyper-util` | 1.12.0 / 0.1.21 | HTTP/1.1 server layer for the WebDAV listener |
 | `axum` | 0.8.9 | REST API routing (path syntax `/api/{*rest}`) |
 | `tower-http` | 0.7.1 | API middleware: auth, CORS, static file serving (`ServeDir`/`ServeFile`), tracing |
-| `tower` (dev-dep) | 0.5.3 | `Oneshot` stack used by REST API tests |
+| `tower` | 0.5.3 | `Oneshot` service helpers for the UI and API tests |
+| `argon2` | 0.5 | In-memory Argon2id password hashing and verification |
 | `libp2p` | 0.57.1 | P2P networking (mdns, ping, request-response CBOR, noise, yamux, tcp, tokio) |
 | `rusqlite` | 0.41.1 | SQLite database support (bundled background worker) |
 | `crc32fast` | 1.5.4 | CRC32 checksum calculation (faster on ARM/Raspberry PI) |
@@ -71,9 +73,10 @@
 ✅ P2P Identity File: ./sqlite/p2p_identity.key for port 4001; ./sqlite/p2p_identity-<port>.key for other P2P ports (auto-created)
 ✅ Required Environment Variables: WEBDAV_USER / WEBDAV_PASS (startup aborts if either is missing)
 ✅ Lock System: FakeLs (for simple tests)
-✅ WebDAV Auth: HTTP Basic Auth with WEBDAV_USER / WEBDAV_PASS, shared auth helpers in src/auth.rs; OPTIONS is unauthenticated
-✅ REST API Auth: same Basic Auth credentials as WebDAV, with /health publicly readable; CORS allows any origin/method
-✅ REST API Endpoints: /health, /api/v1/status, /api/v1/peers (paginated query), /api/v1/files
+✅ WebDAV Auth: shared runtime Basic Auth credentials; OPTIONS is unauthenticated
+✅ REST API Auth: same credentials as WebDAV; /health is public; configuration endpoints enforce same-origin browser requests
+✅ REST API Endpoints: /health, /api/v1/status, /api/v1/peers, /api/v1/files, /api/v1/config
+✅ Runtime configuration: credentials, WEB_DIR and sync limits may change in memory; listener addresses and ports remain startup-only
 ✅ Web UI: static Vue build served from WEB_DIR (default ./web; place built files including index.html there) on the REST API port, public, with SPA fallback; disabled if index.html is missing
 ✅ P2P Discovery: mDNS-based peer discovery (query interval ~15s, advertisement TTL 60s)
 ✅ P2P Transport: TCP with Noise encryption & Yamux multiplexing
@@ -142,15 +145,17 @@ let database = db::Database::open(sqlite_dir, dir).await?;
 let (p2p_handle, p2p_rx) = sync::P2pHandle::channel();
 let (p2p_query_tx, p2p_query_rx) = tokio::sync::mpsc::channel(32);
 
-// P2P worker: owns the swarm, consumes WebDAV events and API queries
-tokio::spawn(p2p::run_discovery(sqlite_dir, dir, database, p2p_rx, p2p_query_rx));
+// config is a shared RuntimeConfig initialized from the startup environment.
+tokio::spawn(p2p::run_discovery_with_config(
+    sqlite_dir, dir, database.clone(), p2p_rx, p2p_query_rx, config.clone(),
+));
 
 // REST API + optional web UI (runs concurrently with the WebDAV server)
-let api_state = api::ApiState { database, p2p_query_tx, auth_user, auth_pass };
-tokio::spawn(api::run_server(api_addr, api_state, web_dir));
+let api_state = api::ApiState { database: database.clone(), p2p_query_tx, config: config.clone() };
+tokio::spawn(api::run_server_dynamic(api_addr, api_state));
 
 // WebDAV server runs in the foreground and returns on shutdown
-webdav::run_server(addr, dir, database, p2p_handle).await
+webdav::run_server_with_config(addr, dir, database, p2p_handle, config).await
 ```
 
 ### REST API Bootstrapping
@@ -159,14 +164,36 @@ let api_host = std::env::var("API_HOST").unwrap_or_else(|_| "127.0.0.1".to_strin
 let api_port: u16 = std::env::var("API_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3000);
 let api_addr: SocketAddr = format!("{api_host}:{api_port}").parse().expect("Invalid API_HOST/API_PORT combination");
 
-let web_dir = std::path::PathBuf::from(
-    std::env::var("WEB_DIR").unwrap_or_else(|_| "./web".to_string()),
-);
-let web_dir = web_dir.join("index.html").is_file().then_some(web_dir);
-tokio::spawn(api::run_server(api_addr, api_state, web_dir));
+tokio::spawn(api::run_server_dynamic(api_addr, api_state));
 ```
 
-The API exposes `/health`, `/api/v1/status`, `/api/v1/peers`, and `/api/v1/files` and reuses the same WebDAV credentials for protected routes. The optional public web UI is served on this listener; unknown client-side routes fall back to `index.html`, while unknown `/api/...` GET routes return 404.
+The API exposes `/health`, `/api/v1/status`, `/api/v1/peers`, `/api/v1/files`, and `/api/v1/config` and reuses the same WebDAV credentials for protected routes. The optional public web UI is served on this listener; unknown client-side routes fall back to `index.html`, while unknown `/api/...` GET routes return 404.
+
+### Runtime configuration API
+
+`GET /api/v1/config` and `PATCH /api/v1/config` require Basic Auth. Updates
+apply in memory only and are lost on restart. Passwords and hashes are never
+returned. Listener addresses and ports cannot be changed through this API.
+Browser requests with an Origin must be same-origin with
+`Sec-Fetch-Site: same-origin`; use a trusted TLS proxy outside loopback and
+preserve the public Host header.
+
+Example `PATCH` JSON (with `Content-Type: application/json`):
+
+```json
+{"revision":1,"changes":{"P2P_SYNC_PIPELINE_DEPTH":3,"WEBDAV_PASS":"example-new-password"}}
+```
+
+Example `GET` or successful `PATCH` response:
+
+```json
+{"revision":2,"WEBDAV_USER":"example-user","WEB_DIR":"./web","web_enabled":true,"P2P_SYNC_PIPELINE_DEPTH":3,"P2P_SYNC_MAX_INBOUND_CHUNKS":2,"read_only":{"WEBDAV_HOST":"127.0.0.1","WEBDAV_PORT":4918,"API_HOST":"127.0.0.1","API_PORT":3000,"P2P_PORT":4001}}
+```
+
+Invalid updates return `400`; a stale revision returns `409` with
+`{"error":"revision conflict"}`. Updates are all-or-nothing. The active
+transfer keeps its pipeline depth; lowering the inbound limit lets existing
+jobs finish before new ones start. `WEB_DIR` must contain a readable index.
 
 ### SQLite Event Persistence
 ```rust

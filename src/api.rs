@@ -1,3 +1,4 @@
+use std::error::Error;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5,19 +6,21 @@ use std::time::{Duration, SystemTime};
 
 use axum::{
     Router,
-    extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    body::Body,
+    extract::{Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json},
     routing::get,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tower::ServiceExt;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
-use crate::auth::is_authorized;
+use crate::config::{ConfigError, ConfigUpdate, RuntimeConfig};
 use crate::db::Database;
 use crate::p2p::{P2pQuery, P2pTransferInfo, PeerInfo};
 
@@ -25,8 +28,7 @@ use crate::p2p::{P2pQuery, P2pTransferInfo, PeerInfo};
 pub struct ApiState {
     pub database: Database,
     pub p2p_query_tx: tokio::sync::mpsc::Sender<P2pQuery>,
-    pub auth_user: String,
-    pub auth_pass: String,
+    pub config: RuntimeConfig,
 }
 
 #[derive(Serialize)]
@@ -51,15 +53,18 @@ async fn health_handler() -> impl IntoResponse {
     })
 }
 
-fn check_auth(
+async fn check_auth(
     headers: &HeaderMap,
     state: &ApiState,
     method: &axum::http::Method,
 ) -> Result<(), StatusCode> {
-    if is_authorized(headers, &state.auth_user, &state.auth_pass, method) {
-        Ok(())
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
+    match state.config.authorize(headers, method).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(StatusCode::UNAUTHORIZED),
+        Err(err) => {
+            tracing::error!("API authentication unavailable: {err:?}");
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
     }
 }
 
@@ -112,7 +117,7 @@ async fn status_handler(
     method: axum::http::Method,
     headers: HeaderMap,
 ) -> Result<Json<StatusResponse>, StatusCode> {
-    check_auth(&headers, &state, &method)?;
+    check_auth(&headers, &state, &method).await?;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     state
@@ -180,7 +185,7 @@ async fn peers_handler(
     headers: HeaderMap,
     Query(params): Query<PeersQuery>,
 ) -> Result<Json<PeersResponse>, StatusCode> {
-    check_auth(&headers, &state, &method)?;
+    check_auth(&headers, &state, &method).await?;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     state
@@ -249,7 +254,7 @@ async fn files_handler(
     headers: HeaderMap,
     Query(params): Query<FilesQuery>,
 ) -> Result<Json<FilesResponse>, StatusCode> {
-    check_auth(&headers, &state, &method)?;
+    check_auth(&headers, &state, &method).await?;
 
     let manifest = state
         .database
@@ -355,6 +360,34 @@ pub async fn run_server(addr: SocketAddr, state: ApiState, web_dir: Option<PathB
     axum::serve(listener, app).await.unwrap();
 }
 
+pub async fn run_server_dynamic(addr: SocketAddr, state: ApiState) -> std::io::Result<()> {
+    let app = build_router_dynamic(state);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    info!("REST API listening on http://{}", addr);
+    axum::serve(listener, app).await
+}
+
+pub fn build_router_dynamic(state: ApiState) -> Router {
+    let fallback_state = state.clone();
+    build_router(state).fallback(move |request: Request| async move {
+        let Some(dir) = fallback_state.config.web_dir() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let index = dir.join("index.html");
+        match ServeDir::new(dir)
+            .fallback(ServeFile::new(index))
+            .oneshot(request)
+            .await
+        {
+            Ok(response) => response.into_response(),
+            Err(err) => {
+                tracing::error!("failed serving web UI: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    })
+}
+
 pub fn build_router_with_web(state: ApiState, web_dir: Option<PathBuf>) -> Router {
     let router = build_router(state);
     let Some(dir) = web_dir else {
@@ -369,6 +402,128 @@ async fn api_not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
+fn config_error(status: StatusCode, message: &'static str) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+fn same_origin(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site")
+        && site != "same-origin"
+        && site != "none"
+    {
+        return false;
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    if headers
+        .get("sec-fetch-site")
+        .is_none_or(|site| site != "same-origin")
+    {
+        return false;
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    origin
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<axum::http::Uri>().ok())
+        .is_some_and(|uri| {
+            matches!(uri.scheme_str(), Some("http" | "https"))
+                && uri
+                    .authority()
+                    .is_some_and(|authority| authority.as_str().eq_ignore_ascii_case(host))
+        })
+}
+
+async fn get_config(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if let Err(status) = check_auth(&headers, &state, &axum::http::Method::GET).await {
+        return config_error(status, "authentication required or unavailable");
+    }
+    if !same_origin(&headers) {
+        return config_error(StatusCode::FORBIDDEN, "origin not allowed");
+    }
+    Json(state.config.view()).into_response()
+}
+
+async fn patch_config(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> axum::response::Response {
+    if let Err(status) = check_auth(&headers, &state, &axum::http::Method::PATCH).await {
+        return config_error(status, "authentication required or unavailable");
+    }
+    if !same_origin(&headers) {
+        return config_error(StatusCode::FORBIDDEN, "origin not allowed");
+    }
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        return config_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "application/json required",
+        );
+    }
+    let bytes = match axum::body::to_bytes(body, 16 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(err)
+            if err
+                .source()
+                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>()) =>
+        {
+            return config_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+        Err(err) => {
+            tracing::warn!("failed to read configuration request body: {err}");
+            return config_error(StatusCode::BAD_REQUEST, "failed to read request body");
+        }
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return config_error(StatusCode::BAD_REQUEST, "invalid JSON");
+    };
+    if value
+        .get("changes")
+        .and_then(|v| v.as_object())
+        .is_some_and(|changes| changes.is_empty() || changes.values().any(|v| v.is_null()))
+    {
+        return config_error(
+            StatusCode::BAD_REQUEST,
+            "changes must contain non-null values",
+        );
+    }
+    drop(value);
+    let Ok(update) = serde_json::from_slice::<ConfigUpdate>(&bytes) else {
+        return config_error(StatusCode::BAD_REQUEST, "invalid configuration payload");
+    };
+    if update.changes_sync() && state.p2p_query_tx.is_closed() {
+        tracing::error!("configuration update rejected: P2P worker unavailable");
+        return config_error(StatusCode::SERVICE_UNAVAILABLE, "P2P worker unavailable");
+    }
+    match state.config.update(update).await {
+        Ok(view) => Json(view).into_response(),
+        Err(ConfigError::Invalid(message)) => config_error(StatusCode::BAD_REQUEST, message),
+        Err(ConfigError::Conflict) => config_error(StatusCode::CONFLICT, "revision conflict"),
+        Err(ConfigError::Unavailable) => {
+            tracing::error!("configuration update unavailable");
+            config_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "configuration update unavailable",
+            )
+        }
+    }
+}
+
 pub fn build_router(state: ApiState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -380,6 +535,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/v1/status", get(status_handler))
         .route("/api/v1/peers", get(peers_handler))
         .route("/api/v1/files", get(files_handler))
+        .route("/api/v1/config", get(get_config).patch(patch_config))
         .route("/api/{*rest}", get(api_not_found))
         .layer(TraceLayer::new_for_http())
         .layer(cors)

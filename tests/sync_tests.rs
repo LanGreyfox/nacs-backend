@@ -833,6 +833,58 @@ async fn large_file_uses_bounded_pipeline_and_orders_chunks() {
 }
 
 #[tokio::test]
+async fn pipeline_changes_apply_to_next_transfer_not_active_transfer() {
+    let data_dir = temp_dir("sync-runtime-window");
+    fs::create_dir_all(&data_dir).unwrap();
+    let peer = PeerId::random();
+    let mut state = SyncState::with_config(SyncConfig {
+        pipeline_depth: 2,
+        max_inbound_chunks: 2,
+    });
+    state.start_pull(
+        &data_dir,
+        peer,
+        "/first".into(),
+        None,
+        EventKind::Created,
+        "peer".into(),
+    );
+    state.update_config(SyncConfig {
+        pipeline_depth: 4,
+        max_inbound_chunks: 4,
+    });
+    let first = state
+        .handle_file_start_window(
+            &data_dir,
+            "/first".into(),
+            5 * 1024 * 1024,
+            "checksum".into(),
+        )
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    state.finish_transfer(peer, "/first");
+    state.start_pull(
+        &data_dir,
+        peer,
+        "/next".into(),
+        None,
+        EventKind::Created,
+        "peer".into(),
+    );
+    let next = state
+        .handle_file_start_window(
+            &data_dir,
+            "/next".into(),
+            5 * 1024 * 1024,
+            "checksum".into(),
+        )
+        .unwrap();
+    assert_eq!(next.len(), 4);
+    state.finish_transfer(peer, "/next");
+    fs::remove_dir_all(&data_dir).unwrap();
+}
+
+#[tokio::test]
 async fn small_file_does_not_enable_pipeline() {
     const CHUNK_SIZE: u64 = 1024 * 1024;
     let data_dir = temp_dir("sync-small-window-data");

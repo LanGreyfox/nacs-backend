@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use nacs_backend::{api, db, p2p, sync, webdav};
+use nacs_backend::{api, config::RuntimeConfig, db, p2p, sync, webdav};
 
 #[tokio::main]
 async fn main() {
@@ -43,15 +43,40 @@ async fn run() -> std::io::Result<()> {
         )
     })?;
 
+    let web_dir =
+        std::path::PathBuf::from(std::env::var("WEB_DIR").unwrap_or_else(|_| "./web".to_string()));
+    let config = RuntimeConfig::new(
+        username,
+        password,
+        web_dir,
+        sync::SyncConfig::from_env()?,
+        host,
+        port,
+        api_host,
+        api_port,
+        p2p::configured_peer_port()?,
+    )
+    .await?;
+    if config.web_dir().is_none() {
+        eprintln!("No index.html in configured web directory; web UI disabled");
+    }
     let database = db::Database::open(sqlite_dir, dir).await?;
     let (p2p_handle, p2p_rx) = sync::P2pHandle::channel();
     let (p2p_query_tx, p2p_query_rx) = tokio::sync::mpsc::channel(32);
 
     tokio::spawn({
         let database = database.clone();
+        let config = config.clone();
         async move {
-            if let Err(err) =
-                p2p::run_discovery(sqlite_dir, dir, database, p2p_rx, p2p_query_rx).await
+            if let Err(err) = p2p::run_discovery_with_config(
+                sqlite_dir,
+                dir,
+                database,
+                p2p_rx,
+                p2p_query_rx,
+                config,
+            )
+            .await
             {
                 eprintln!("p2p discovery stopped: {err}");
             }
@@ -61,18 +86,13 @@ async fn run() -> std::io::Result<()> {
     let api_state = api::ApiState {
         database: database.clone(),
         p2p_query_tx,
-        auth_user: username.clone(),
-        auth_pass: password.clone(),
+        config: config.clone(),
     };
-    let web_dir =
-        std::path::PathBuf::from(std::env::var("WEB_DIR").unwrap_or_else(|_| "./web".to_string()));
-    let web_dir = if web_dir.join("index.html").is_file() {
-        Some(web_dir)
-    } else {
-        eprintln!("No index.html in {}; web UI disabled", web_dir.display());
-        None
-    };
-    tokio::spawn(api::run_server(api_addr, api_state, web_dir));
+    tokio::spawn(async move {
+        if let Err(err) = api::run_server_dynamic(api_addr, api_state).await {
+            eprintln!("REST API stopped: {err}");
+        }
+    });
 
-    webdav::run_server(addr, dir, database, p2p_handle).await
+    webdav::run_server_with_config(addr, dir, database, p2p_handle, config).await
 }
