@@ -263,6 +263,226 @@ async fn files_returns_resources_tombstones_and_filters() {
 }
 
 #[tokio::test]
+async fn files_page_across_resources_and_tombstones_with_literal_filters() {
+    let dir = temp_dir("files-pagination");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    for name in [
+        "p-live1",
+        "p-live2",
+        "p-gone1",
+        "p-gone2",
+        "p%_literal",
+        "xÄ",
+    ] {
+        fs::write(data.join(name), name).unwrap();
+    }
+    let database = Database::open(dir.join("sqlite"), &data).await.unwrap();
+    for name in ["p-gone1", "p-gone2"] {
+        database.record(EventEnvelope {
+            event_kind: EventKind::Created,
+            source_path: format!("/{name}"),
+            destination_path: None,
+            checksum: None,
+            method: "PUT".to_string(),
+            status_code: 201,
+            username: "alice".to_string(),
+        });
+    }
+    database.manifest().await.unwrap();
+    for name in ["p-gone1", "p-gone2"] {
+        fs::remove_file(data.join(name)).unwrap();
+        database.record(EventEnvelope {
+            event_kind: EventKind::Deleted,
+            source_path: format!("/{name}"),
+            destination_path: None,
+            checksum: None,
+            method: "DELETE".to_string(),
+            status_code: 204,
+            username: "alice".to_string(),
+        });
+    }
+    let (p2p_query_tx, _rx) = mpsc::channel(1);
+    let app = build_router(state(database.clone(), p2p_query_tx));
+    for (uri, resources, tombstones, total, more) in [
+        (
+            "/api/v1/files?path_prefix=/p-&limit=2&offset=1",
+            vec!["/p-live2"],
+            vec!["/p-gone1"],
+            4,
+            true,
+        ),
+        (
+            "/api/v1/files?path_prefix=/p-&limit=2&offset=3",
+            vec![],
+            vec!["/p-gone2"],
+            4,
+            false,
+        ),
+        (
+            "/api/v1/files?path_prefix=/p-&kind=folder",
+            vec![],
+            vec!["/p-gone1", "/p-gone2"],
+            2,
+            false,
+        ),
+        (
+            "/api/v1/files?path_prefix=/p%25_",
+            vec!["/p%_literal"],
+            vec![],
+            1,
+            false,
+        ),
+        ("/api/v1/files?path_prefix=/P", vec![], vec![], 0, false),
+        (
+            "/api/v1/files?path_prefix=/x%C3%84",
+            vec!["/xÄ"],
+            vec![],
+            1,
+            false,
+        ),
+        (
+            "/api/v1/files?path_prefix=/p-&limit=0",
+            vec![],
+            vec![],
+            4,
+            true,
+        ),
+        (
+            "/api/v1/files?path_prefix=/p-&limit=2&offset=99999",
+            vec![],
+            vec![],
+            4,
+            false,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(AUTHORIZATION, auth_header())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = json_body(response).await;
+        let paths = |key: &str| {
+            body[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["path"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths("resources"), resources, "{uri}");
+        assert_eq!(paths("tombstones"), tombstones, "{uri}");
+        assert_eq!(body["pagination"]["total"], total, "{uri}");
+        assert_eq!(body["pagination"]["has_more"], more, "{uri}");
+    }
+
+    fs::write(data.join("p-new"), b"new").unwrap();
+    database.record(EventEnvelope {
+        event_kind: EventKind::Created,
+        source_path: "/p-new".to_string(),
+        destination_path: None,
+        checksum: None,
+        method: "PUT".to_string(),
+        status_code: 201,
+        username: "alice".to_string(),
+    });
+    database.manifest().await.unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/files?path_prefix=/p-new")
+                .header(AUTHORIZATION, auth_header())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = json_body(response).await;
+    assert_eq!(body["resources"][0]["path"], "/p-new");
+    assert_eq!(body["resources"][0]["size"], 3);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn files_reports_initial_index_failure() {
+    let dir = temp_dir("files-index-failure");
+    let data = dir.join("data");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&data, b"not a directory").unwrap();
+    let database = Database::open(dir.join("sqlite"), &data).await.unwrap();
+    let (p2p_query_tx, _rx) = mpsc::channel(1);
+    let response = build_router(state(database, p2p_query_tx))
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/files")
+                .header(AUTHORIZATION, auth_header())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "creates 100,000 files for a manual performance measurement"]
+async fn benchmark_large_file_listing() {
+    use std::time::Instant;
+
+    let dir = temp_dir("files-benchmark");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    for i in 0..100_000 {
+        fs::write(data.join(format!("file-{i:06}")), b"").unwrap();
+    }
+    let database = Database::open(dir.join("sqlite"), &data).await.unwrap();
+    let (p2p_query_tx, _rx) = mpsc::channel(1);
+    let app = build_router(state(database, p2p_query_tx));
+    let first = Instant::now();
+    let request = |uri: &str| {
+        Request::builder()
+            .uri(uri)
+            .header(AUTHORIZATION, auth_header())
+            .body(Body::empty())
+            .unwrap()
+    };
+    let initial = app.clone().oneshot(request("/api/v1/files")).await.unwrap();
+    assert_eq!(json_body(initial).await["pagination"]["total"], 100_001);
+    eprintln!("Initial scan and first request: {:?}", first.elapsed());
+    for uri in [
+        "/api/v1/files?limit=100&offset=0",
+        "/api/v1/files?limit=100&offset=50000",
+        "/api/v1/files?limit=100&path_prefix=/file-09&kind=file",
+    ] {
+        let mut durations = Vec::new();
+        for _ in 0..30 {
+            let started = Instant::now();
+            let response = app.clone().oneshot(request(uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json_body(response).await["resources"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                100
+            );
+            durations.push(started.elapsed());
+        }
+        durations.sort();
+        eprintln!("{uri}: p50={:?}, p95={:?}", durations[14], durations[28]);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn p2p_channel_failure_returns_internal_server_error() {
     let (database, dir) = database("p2p-error").await;
     let (p2p_query_tx, p2p_query_rx) = mpsc::channel(1);

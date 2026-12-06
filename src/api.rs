@@ -251,27 +251,25 @@ async fn files_handler(
 ) -> Result<Json<FilesResponse>, StatusCode> {
     check_auth(&headers, &state, &method)?;
 
-    let manifest = state
+    let limit = params.limit.unwrap_or(100).min(1000);
+    let offset = params.offset.unwrap_or(0);
+    let page = state
         .database
-        .manifest()
+        .files(
+            limit,
+            offset,
+            params.kind.unwrap_or_else(|| "all".to_string()),
+            params.path_prefix.unwrap_or_default(),
+        )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            eprintln!("failed to query file index: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
-    let kind_filter = params.kind.as_deref().unwrap_or("all");
-    let path_prefix = params.path_prefix.as_deref().unwrap_or("");
-
-    let mut resources: Vec<FileEntryResponse> = manifest
+    let resources = page
         .resources
         .into_iter()
-        .filter(|r| {
-            if kind_filter != "all" && r.resource_kind != kind_filter {
-                return false;
-            }
-            if !path_prefix.is_empty() && !r.resource_path.starts_with(path_prefix) {
-                return false;
-            }
-            true
-        })
         .map(|r| FileEntryResponse {
             path: r.resource_path,
             kind: r.resource_kind,
@@ -281,42 +279,21 @@ async fn files_handler(
         })
         .collect();
 
-    let mut tombstones: Vec<TombstoneResponse> = manifest
+    let tombstones = page
         .tombstones
         .into_iter()
-        .filter(|t| t.resource_path.starts_with(path_prefix))
         .map(|t| TombstoneResponse {
             path: t.resource_path,
             deleted_at: parse_timestamp(&t.deleted_at),
         })
         .collect();
 
-    resources.sort_by(|a, b| a.path.cmp(&b.path));
-    tombstones.sort_by(|a, b| a.path.cmp(&b.path));
-
-    let limit = params.limit.unwrap_or(100).min(1000);
-    let offset = params.offset.unwrap_or(0);
-
-    let total_resources = resources.len();
-    let total_tombstones = tombstones.len();
-    let total = total_resources + total_tombstones;
-
-    let resources_paginated: Vec<_> = resources.into_iter().skip(offset).take(limit).collect();
-    let remaining_limit = limit.saturating_sub(resources_paginated.len());
-    // Global offset applies across resources + tombstones (resources first).
-    // Without this, an offset beyond all resources would still return the first tombstones.
-    let tombstone_offset = offset.saturating_sub(total_resources);
-    let tombstones_paginated: Vec<_> = tombstones
-        .into_iter()
-        .skip(tombstone_offset)
-        .take(remaining_limit)
-        .collect();
-
-    let has_more = offset + limit < total;
+    let total = page.total;
+    let has_more = offset.saturating_add(limit) < total;
 
     Ok(Json(FilesResponse {
-        resources: resources_paginated,
-        tombstones: tombstones_paginated,
+        resources,
+        tombstones,
         pagination: PaginationResponse {
             limit,
             offset,

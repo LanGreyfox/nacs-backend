@@ -4,7 +4,7 @@
 | Attribute | Value |
 |-----------|-------|
 | **Language** | Rust |
-| **Version** | 0.1.1 (see CHANGELOG.md; Cargo.toml still declares 0.1.0) |
+| **Version** | 0.1.4 (see Cargo.toml and CHANGELOG.md) |
 | **Primary Function** | WebDAV server with P2P discovery, file sync, and a monitoring REST API based on `dav-server`, `libp2p`, and `axum` |
 
 ---
@@ -16,6 +16,7 @@
 │   ├── api.rs               # REST monitoring API: health, sync status, peers, and file manifest endpoints
 │   ├── auth.rs              # Shared HTTP Basic Auth parsing/validation (WebDAV + REST API)
 │   ├── db.rs                # SQLite persistence layer and background worker
+│   ├── file_index.rs        # Indexed REST file listing and background reconciliation
 │   ├── webdav.rs            # WebDAV server implementation and semantic FileEvent classification
 │   ├── p2p.rs               # P2P peer discovery with libp2p and mDNS
 │   ├── sync.rs              # P2P file replication protocol (serial chunked transfers)
@@ -31,7 +32,7 @@
 ├── Cargo.lock               # Pinned dependency lockfile
 ├── AGENTS.md                # Agent project information ✅
 ├── README.md                # User-facing project documentation
-├── CHANGELOG.md             # Keep a Changelog history (0.1.0 / 0.1.1)
+├── CHANGELOG.md             # Keep a Changelog history
 ├── .github/workflows/ci.yml # CI: fmt check, clippy -D warnings, release build, cargo test --all
 ├── data/                    # WebDAV storage directory (auto-created)
 ├── sqlite/                  # SQLite storage directory (auto-created)
@@ -74,6 +75,7 @@
 ✅ WebDAV Auth: HTTP Basic Auth with WEBDAV_USER / WEBDAV_PASS, shared auth helpers in src/auth.rs; OPTIONS is unauthenticated
 ✅ REST API Auth: same Basic Auth credentials as WebDAV, with /health publicly readable; CORS allows any origin/method
 ✅ REST API Endpoints: /health, /api/v1/status, /api/v1/peers (paginated query), /api/v1/files
+✅ REST file listing: SQLite pagination, incremental event updates, and background reconciliation every 60s after the previous scan; first request waits for the initial scan
 ✅ Web UI: static Vue build served from WEB_DIR (default ./web; place built files including index.html there) on the REST API port, public, with SPA fallback; disabled if index.html is missing
 ✅ P2P Discovery: mDNS-based peer discovery (query interval ~15s, advertisement TTL 60s)
 ✅ P2P Transport: TCP with Noise encryption & Yamux multiplexing
@@ -177,6 +179,11 @@ webdav::run_server(addr, "./data", database, p2p_handle).await?;
 
 The WebDAV layer sends events to a background SQLite worker via `mpsc`.
 The worker stores current resources, archived resources, and the event history.
+The REST file index is maintained separately, uses a dedicated SQLite read
+connection, and replays events recorded during a background scan before
+publishing it. A failed refresh is logged and preserves the last complete view.
+External filesystem changes and directory descendants can appear after the
+next reconciliation; the P2P manifest path remains unchanged.
 `webdav::run_server` classifies each request method + response status into a semantic `FileEvent`
 (Created, Edited, Deleted, Renamed, Moved, Copied, DirCreated, PropPatched, Locked, Unlocked, Read, Listed, Options)
 and additionally announces it to the P2P layer via the `P2pHandle`.
@@ -254,7 +261,7 @@ pub async fn run_discovery(
 | Field | Value |
 |-------|-------|
 | **Created** | Automatically for agent project context |
-| **Last Updated** | 2026-11-07 (v0.1.1: dependency refresh — axum 0.8, tower-http 0.7, libp2p 0.57, rusqlite 0.41; documented `src/auth.rs`, `tests/api_tests.rs`, CHANGELOG.md, and CI workflow; corrected code snippets, env vars, and reconnect/heartbeat policy notes) |
+| **Last Updated** | 2026-12-06 (v0.1.4: indexed REST file listing and background reconciliation) |
 | **Status** | ✅ Active project info for future interactions |
 | **P2P Status** | ✅ Peer discovery, keepalive, heartbeat, dial guards, reconnect sweep, serial chunked file sync, and REST monitoring API implemented |
 
