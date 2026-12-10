@@ -232,6 +232,101 @@ async fn record_deleted_event_archives_resource_and_removes_active_row() {
 }
 
 #[tokio::test]
+async fn deleting_a_folder_removes_indexed_descendants_and_adds_tombstones() {
+    let base_dir = temp_dir("db-delete-folder");
+    let data_dir = base_dir.join("data");
+    let sqlite_dir = base_dir.join("sqlite");
+    let sqlite_path = sqlite_dir.join("webdav.db");
+
+    fs::create_dir_all(data_dir.join("docs/sub")).expect("nested dirs should be created");
+    fs::write(data_dir.join("docs/sub/report.txt"), b"report")
+        .expect("nested file should be created");
+
+    let database = open_database(&sqlite_dir, &data_dir).await;
+
+    for (event_kind, path, method, status_code) in [
+        (EventKind::DirCreated, "/docs", "MKCOL", 201),
+        (EventKind::DirCreated, "/docs/sub", "MKCOL", 201),
+        (EventKind::Created, "/docs/sub/report.txt", "PUT", 201),
+    ] {
+        database.record(EventEnvelope {
+            event_kind,
+            source_path: path.to_string(),
+            destination_path: None,
+            checksum: None,
+            method: method.to_string(),
+            status_code,
+            username: "alice".to_string(),
+        });
+    }
+
+    wait_for_condition(Duration::from_secs(2), || {
+        let conn = open_conn(&sqlite_path);
+        conn.query_row("SELECT COUNT(*) FROM resources", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|count| count == 3)
+        .unwrap_or(false)
+    });
+
+    fs::remove_dir_all(data_dir.join("docs")).expect("docs dir should be removable");
+
+    database.record(EventEnvelope {
+        event_kind: EventKind::Deleted,
+        source_path: "/docs".to_string(),
+        destination_path: None,
+        checksum: None,
+        method: "DELETE".to_string(),
+        status_code: 204,
+        username: "alice".to_string(),
+    });
+
+    wait_for_condition(Duration::from_secs(2), || {
+        let conn = open_conn(&sqlite_path);
+        let resource_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resources", [], |row| row.get(0))
+            .expect("should query resource count");
+        let archive_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_archive", [], |row| {
+                row.get(0)
+            })
+            .expect("should query archive count");
+        resource_count == 0 && archive_count == 3
+    });
+
+    let manifest = database
+        .manifest()
+        .await
+        .expect("manifest should be readable");
+
+    assert!(
+        manifest
+            .resources
+            .iter()
+            .all(|entry| entry.resource_path != "/docs"
+                && !entry.resource_path.starts_with("/docs/")),
+        "deleted folders and their descendants must not remain in the manifest: {:?}",
+        manifest
+            .resources
+            .iter()
+            .map(|entry| entry.resource_path.as_str())
+            .collect::<Vec<_>>()
+    );
+    let mut tombstone_paths: Vec<_> = manifest
+        .tombstones
+        .iter()
+        .map(|entry| entry.resource_path.as_str())
+        .collect();
+    tombstone_paths.sort_unstable();
+    assert_eq!(
+        tombstone_paths,
+        ["/docs", "/docs/sub", "/docs/sub/report.txt"]
+    );
+
+    fs::remove_dir_all(&base_dir).expect("temp dir should be removed");
+}
+
+#[tokio::test]
 async fn checksum_is_computed_from_webdav_path_relative_to_data_dir() {
     let sqlite_dir = temp_dir("db-checksum-sqlite");
     let data_dir = temp_dir("db-checksum-data");

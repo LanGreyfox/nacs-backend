@@ -44,6 +44,19 @@ impl EventKind {
             Self::DirCreated => "dir_created",
         }
     }
+
+    pub(crate) fn from_storage(value: &str) -> Option<Self> {
+        match value {
+            "created" => Some(Self::Created),
+            "edited" => Some(Self::Edited),
+            "deleted" => Some(Self::Deleted),
+            "renamed" => Some(Self::Renamed),
+            "moved" => Some(Self::Moved),
+            "copied" => Some(Self::Copied),
+            "dir_created" => Some(Self::DirCreated),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -377,7 +390,16 @@ fn build_manifest_inner(
     for row in rows {
         let (resource_path, resource_kind, checksum, updated_at) = row?;
         let size = if resource_kind == "folder" {
-            0
+            match fs::metadata(resource_fs_path(data_dir, &resource_path)) {
+                Ok(metadata) if metadata.is_dir() => 0,
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) if cache.is_some() => return Err(ManifestError::Io(err)),
+                Err(err) => {
+                    eprintln!("failed to inspect folder {resource_path} for manifest: {err}");
+                    continue;
+                }
+            }
         } else {
             match file_size(data_dir, &resource_path) {
                 Ok(size) => size,
@@ -432,10 +454,13 @@ fn build_manifest_inner(
 }
 
 pub(crate) fn file_size(data_dir: &Path, webdav_path: &str) -> io::Result<u64> {
-    let decoded = percent_decode_lossy(webdav_path);
-    let rel = decoded.trim_start_matches('/');
-    let metadata = fs::metadata(data_dir.join(rel))?;
+    let metadata = fs::metadata(resource_fs_path(data_dir, webdav_path))?;
     Ok(metadata.len())
+}
+
+fn resource_fs_path(data_dir: &Path, webdav_path: &str) -> PathBuf {
+    let decoded = percent_decode_lossy(webdav_path);
+    data_dir.join(decoded.trim_start_matches('/'))
 }
 
 fn percent_decode_lossy(input: &str) -> String {
@@ -592,10 +617,15 @@ fn apply_event(
 
     match event.event_kind {
         EventKind::Deleted => {
+            let descendants = load_descendant_resources(&tx, &source_path)?;
             if let Some(row) = source_row.as_ref() {
                 archive_resource_id = Some(archive_resource(&tx, row, "delete", &event, None)?);
                 tx.execute("DELETE FROM resources WHERE id = ?1", params![row.id])?;
                 checksum = row.checksum.clone();
+            }
+            for row in descendants {
+                archive_resource(&tx, &row, "delete", &event, None)?;
+                tx.execute("DELETE FROM resources WHERE id = ?1", params![row.id])?;
             }
         }
         EventKind::Renamed | EventKind::Moved => {
@@ -718,7 +748,13 @@ fn apply_event(
         ],
     )?;
 
-    crate::file_index::apply_event(&tx, data_dir, &source_path, destination_path.as_deref())?;
+    crate::file_index::apply_event(
+        &tx,
+        data_dir,
+        event.event_kind,
+        &source_path,
+        destination_path.as_deref(),
+    )?;
     tx.commit()
 }
 
@@ -831,23 +867,49 @@ fn load_resource(
         WHERE resource_path = ?1
         "#,
         params![resource_path],
-        |row| {
-            let resource_kind = match row.get::<_, String>(3)?.as_str() {
-                "folder" => ResourceKind::Folder,
-                _ => ResourceKind::File,
-            };
-
-            Ok(ResourceRow {
-                id: row.get(0)?,
-                resource_path: row.get(1)?,
-                current_folder: row.get(2)?,
-                resource_kind,
-                checksum: row.get(4)?,
-                checksum_algorithm: row.get(5)?,
-            })
-        },
+        resource_row_from_sql,
     )
     .optional()
+}
+
+/// Loads all indexed resources nested below `resource_path`. Used to remove
+/// descendants when a collection is deleted as a whole.
+fn load_descendant_resources(
+    tx: &rusqlite::Transaction<'_>,
+    resource_path: &str,
+) -> rusqlite::Result<Vec<ResourceRow>> {
+    let mut stmt = tx.prepare(
+        r#"
+        SELECT
+            id,
+            resource_path,
+            current_folder,
+            resource_kind,
+            checksum,
+            checksum_algorithm
+        FROM resources
+        WHERE resource_path <> ?1
+          AND substr(resource_path, 1, length(?1) + 1) = ?1 || '/'
+        "#,
+    )?;
+    stmt.query_map(params![resource_path], resource_row_from_sql)?
+        .collect()
+}
+
+fn resource_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceRow> {
+    let resource_kind = match row.get::<_, String>(3)?.as_str() {
+        "folder" => ResourceKind::Folder,
+        _ => ResourceKind::File,
+    };
+
+    Ok(ResourceRow {
+        id: row.get(0)?,
+        resource_path: row.get(1)?,
+        current_folder: row.get(2)?,
+        resource_kind,
+        checksum: row.get(4)?,
+        checksum_algorithm: row.get(5)?,
+    })
 }
 
 fn resolve_resource_kind(event_kind: EventKind, existing: Option<&ResourceRow>) -> ResourceKind {
