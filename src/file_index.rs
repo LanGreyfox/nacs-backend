@@ -10,7 +10,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use tokio::sync::{Semaphore, watch};
 
-use crate::db::{ManifestEntry, TombstoneEntry, build_index_manifest};
+use crate::db::{EventKind, ManifestEntry, TombstoneEntry, build_index_manifest};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -202,16 +202,25 @@ fn publish(
     .map_err(io::Error::other)?;
     {
         let mut events = tx
-            .prepare("SELECT source_path, destination_path FROM events WHERE id > ?1 ORDER BY id")
+            .prepare(
+                "SELECT event_type, source_path, destination_path
+                 FROM events WHERE id > ?1 ORDER BY id",
+            )
             .map_err(io::Error::other)?;
         let changed = events
             .query_map([last_event], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })
             .map_err(io::Error::other)?;
         for event in changed {
-            let (source, destination) = event.map_err(io::Error::other)?;
-            apply_event(&tx, data_dir, &source, destination.as_deref())
+            let (kind, source, destination) = event.map_err(io::Error::other)?;
+            // Unknown kinds only need the unchanged exact-path update.
+            let event_kind = EventKind::from_storage(&kind).unwrap_or(EventKind::Created);
+            apply_event(&tx, data_dir, event_kind, &source, destination.as_deref())
                 .map_err(io::Error::other)?;
         }
     }
@@ -222,9 +231,26 @@ fn publish(
 pub(crate) fn apply_event(
     tx: &Transaction<'_>,
     data_dir: &Path,
+    event_kind: EventKind,
     source: &str,
     destination: Option<&str>,
 ) -> rusqlite::Result<()> {
+    match event_kind {
+        EventKind::Deleted => remove_subtree(tx, source)?,
+        EventKind::Renamed | EventKind::Moved => {
+            remove_subtree(tx, source)?;
+            if let Some(path) = destination {
+                remove_subtree(tx, path)?;
+            }
+        }
+        EventKind::Copied => {
+            if let Some(path) = destination {
+                remove_subtree(tx, path)?;
+            }
+        }
+        EventKind::Created | EventKind::Edited | EventKind::DirCreated => {}
+    }
+
     for path in [Some(source), destination].into_iter().flatten() {
         let resource = tx
             .query_row(
@@ -270,6 +296,31 @@ pub(crate) fn apply_event(
             [path],
         )?;
     }
+    Ok(())
+}
+
+/// Removes all indexed descendants of `path` from the API view and refreshes
+/// their tombstones. A WebDAV DELETE or MOVE of a collection only reports the
+/// collection itself, so its children have to be handled explicitly instead of
+/// lingering until the next reconciliation.
+fn remove_subtree(tx: &Transaction<'_>, path: &str) -> rusqlite::Result<()> {
+    let descendant_filter = "substr(resource_path, 1, length(?1) + 1) = ?1 || '/'";
+    tx.execute(
+        &format!("DELETE FROM api_resources WHERE {descendant_filter}"),
+        [path],
+    )?;
+    tx.execute(
+        &format!(
+            "INSERT INTO api_tombstones SELECT resource_path, MAX(archived_at)
+             FROM resource_archive
+             WHERE {descendant_filter} AND archived_reason = 'delete'
+               AND NOT EXISTS (SELECT 1 FROM resources WHERE resources.resource_path = resource_archive.resource_path)
+             GROUP BY resource_path
+             ON CONFLICT(resource_path) DO UPDATE SET deleted_at = excluded.deleted_at
+             WHERE api_tombstones.deleted_at IS NOT excluded.deleted_at"
+        ),
+        [path],
+    )?;
     Ok(())
 }
 
@@ -433,6 +484,138 @@ mod tests {
         fs::write(&data, b"not a directory").unwrap();
         assert!(refresh(&db_path, &data, &mut cache).is_err());
         assert_eq!(query_page(&db_path, 10, 0, "file", "/").unwrap().total, 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleted_folder_removes_descendants_from_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "nacs-index-delete-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = dir.join("data");
+        let sqlite = dir.join("sqlite");
+        fs::create_dir_all(data.join("docs/sub")).unwrap();
+        fs::write(data.join("docs/sub/report.txt"), b"report").unwrap();
+        let database = crate::db::Database::open(&sqlite, &data).await.unwrap();
+        let db_path = sqlite.join("webdav.db");
+        let mut cache = HashMap::new();
+        refresh(&db_path, &data, &mut cache).unwrap();
+        // data root plus /docs, /docs/sub and /docs/sub/report.txt
+        assert_eq!(query_page(&db_path, 10, 0, "all", "/").unwrap().total, 4);
+
+        for (event_kind, path, method) in [
+            (crate::db::EventKind::DirCreated, "/docs", "MKCOL"),
+            (crate::db::EventKind::DirCreated, "/docs/sub", "MKCOL"),
+            (crate::db::EventKind::Created, "/docs/sub/report.txt", "PUT"),
+        ] {
+            database.record(crate::db::EventEnvelope {
+                event_kind,
+                source_path: path.to_string(),
+                destination_path: None,
+                checksum: None,
+                method: method.to_string(),
+                status_code: 201,
+                username: "test".to_string(),
+            });
+        }
+        database.manifest().await.unwrap();
+
+        fs::remove_dir_all(data.join("docs")).unwrap();
+        database.record(crate::db::EventEnvelope {
+            event_kind: crate::db::EventKind::Deleted,
+            source_path: "/docs".to_string(),
+            destination_path: None,
+            checksum: None,
+            method: "DELETE".to_string(),
+            status_code: 204,
+            username: "test".to_string(),
+        });
+        database.manifest().await.unwrap();
+
+        let page = query_page(&db_path, 10, 0, "all", "/").unwrap();
+        assert_eq!(
+            page.resources
+                .iter()
+                .map(|entry| entry.resource_path.as_str())
+                .collect::<Vec<_>>(),
+            ["/"],
+            "deleted folder descendants must disappear immediately"
+        );
+        let mut tombstone_paths: Vec<_> = page
+            .tombstones
+            .iter()
+            .map(|entry| entry.resource_path.as_str())
+            .collect();
+        tombstone_paths.sort_unstable();
+        assert_eq!(
+            tombstone_paths,
+            ["/docs", "/docs/sub", "/docs/sub/report.txt"]
+        );
+
+        refresh(&db_path, &data, &mut cache).unwrap();
+        let page = query_page(&db_path, 10, 0, "all", "/").unwrap();
+        assert_eq!(
+            page.resources
+                .iter()
+                .map(|entry| entry.resource_path.as_str())
+                .collect::<Vec<_>>(),
+            ["/"]
+        );
+        assert_eq!(page.tombstones.len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_drops_indexed_folders_missing_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "nacs-index-stale-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = dir.join("data");
+        let sqlite = dir.join("sqlite");
+        fs::create_dir_all(&data).unwrap();
+        let database = crate::db::Database::open(&sqlite, &data).await.unwrap();
+        let db_path = sqlite.join("webdav.db");
+        open_connection(&db_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO resources (
+                    resource_path, current_folder, resource_kind, last_event_type,
+                    last_method, last_status_code
+                 ) VALUES ('/stale', '/', 'folder', 'dir_created', 'MKCOL', 201)",
+                [],
+            )
+            .unwrap();
+
+        let mut cache = HashMap::new();
+        refresh(&db_path, &data, &mut cache).unwrap();
+
+        let page = query_page(&db_path, 10, 0, "all", "/").unwrap();
+        assert!(
+            page.resources
+                .iter()
+                .all(|entry| entry.resource_path != "/stale"),
+            "stale folder row must not be published"
+        );
+        assert!(page.tombstones.is_empty());
+        assert!(
+            database
+                .manifest()
+                .await
+                .unwrap()
+                .resources
+                .iter()
+                .all(|entry| entry.resource_path != "/stale")
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-10
+
+### Fixed
+
+- Remove the descendants of a deleted collection from the resource index and the
+  REST file listing, so folders deleted over WebDAV no longer stay visible.
+  Deleted descendants are archived and become tombstones for P2P reconciliation.
+- Skip indexed folders that no longer exist on disk when building the manifest
+  instead of publishing them as live resources.
+
 ## [0.1.4] - 2026-12-06
 
 ### Changed
