@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-20
+
+### Added
+
+- Automated GitHub Releases with Linux binaries for x86_64, aarch64, and
+  armv7 using GNU and musl targets, and SHA-256 checksums.
+- Embedded the web UI in the binary, with optional external directory override.
+- Release notes extracted from the corresponding changelog section.
+
+### Changed
+
+- Bumped the project version to 0.1.6.
+
 ## [0.1.5] - 2026-12-10
 
 ### Fixed

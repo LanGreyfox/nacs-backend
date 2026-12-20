@@ -1,6 +1,6 @@
 [package]
 name = "nacs-backend"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 
 [dependencies]
@@ -18,6 +18,9 @@ axum = "0.8.9"
 tower-http = { version = "0.7.1", features = ["auth", "add-extension", "cors", "fs", "trace"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 tracing = "0.1.44"
+include_dir = "0.7.4"
+mime_guess = "2.0.5"
+percent-encoding = "2.3.2"
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }

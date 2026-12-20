@@ -6,7 +6,10 @@ use std::{
 
 use axum::{
     body::{Body, to_bytes},
-    http::{Request, StatusCode, header::AUTHORIZATION},
+    http::{
+        Method, Request, StatusCode,
+        header::{self, AUTHORIZATION},
+    },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nacs_backend::{
@@ -542,16 +545,104 @@ async fn serves_static_web_with_spa_fallback_and_api_404() {
 }
 
 #[tokio::test]
-async fn without_web_dir_root_is_not_found() {
-    let (database, dir) = database("noweb").await;
+async fn serves_embedded_web_without_a_directory() {
+    let (database, dir) = database("embedded-web").await;
     let (p2p_query_tx, _p2p_query_rx) = mpsc::channel(1);
     let app = build_router_with_web(state(database, p2p_query_tx), None);
+    let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web");
+
+    let mut directories = vec![web.clone()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+                continue;
+            }
+
+            let relative = path.strip_prefix(&web).unwrap();
+            let uri = format!(
+                "/{}",
+                relative
+                    .components()
+                    .map(|part| percent_encoding::utf8_percent_encode(
+                        part.as_os_str().to_str().unwrap(),
+                        percent_encoding::NON_ALPHANUMERIC,
+                    )
+                    .to_string())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{}", relative.display());
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                mime_guess::from_path(&path)
+                    .first_or_octet_stream()
+                    .as_ref()
+            );
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            assert_eq!(body.as_ref(), fs::read(&path).unwrap());
+        }
+    }
+
+    for uri in ["/", "/some/spa/route"] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            fs::read(web.join("index.html")).unwrap()
+        );
+    }
+
+    for (method, uri, expected) in [
+        (Method::GET, "/api/v1/unknown", StatusCode::NOT_FOUND),
+        (Method::POST, "/", StatusCode::METHOD_NOT_ALLOWED),
+        (Method::GET, "/%2e%2e/index.html", StatusCode::BAD_REQUEST),
+        (Method::GET, "/%ff", StatusCode::BAD_REQUEST),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{uri}");
+    }
 
     let response = app
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     fs::remove_dir_all(dir).expect("temporary directory should be removed");
 }

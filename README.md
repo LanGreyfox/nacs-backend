@@ -1,14 +1,49 @@
-# NACS Backend — WebDAV Server
+# Network Attached Client Storage Backend — NACS
+
+<p align="center">
+  <img src="icon.svg" alt="NACS networked storage" width="128">
+</p>
+
+[![CI](https://github.com/LanGreyfox/nacs-backend/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/LanGreyfox/nacs-backend/actions/workflows/ci.yml)
 
 This repository contains a WebDAV server built with dav-server and Tokio.
 
 The server also persists WebDAV file events to SQLite through a background worker.
-It now includes a P2P file replication layer that exchanges manifests and
-transfers file contents using **serial chunked pull-based requests** (one file at a time globally, FIFO queue, streamed in 1 MiB chunks).
+Its P2P layer lets multiple NACS nodes discover one another on the local network
+and replicate file and folder changes between them. Nodes exchange manifests
+and pull file contents on demand using **serial chunked requests** (one file at
+a time globally, FIFO queue, streamed in 1 MiB chunks).
 
 ## Requirements
 
-- Rust (cargo) toolchain
+- For building from source: Rust (cargo) toolchain.
+- For release binaries: a compatible Linux system (see below).
+
+## Linux releases
+
+[GitHub Releases](https://github.com/LanGreyfox/nacs-backend/releases) provides
+binaries for x86_64, aarch64 (64-bit ARM), and armv7 (32-bit ARM hard-float).
+Choose a `gnu` binary for a compatible glibc-based distribution or a `musl`
+binary for static linking. GNU builds require a sufficiently recent glibc.
+
+Download the binary for your target and `SHA256SUMS` from the same release.
+For example, for x86_64 GNU on version 0.1.6:
+
+```bash
+grep '  nacs-backend-0.1.6-x86_64-unknown-linux-gnu$' SHA256SUMS | sha256sum -c
+chmod +x nacs-backend-0.1.6-x86_64-unknown-linux-gnu
+WEBDAV_USER="youruser" WEBDAV_PASS="yourpassword" ./nacs-backend-0.1.6-x86_64-unknown-linux-gnu
+```
+
+The web UI is embedded in each binary; no separate download is required.
+An external `./web` directory or `WEB_DIR` can override the embedded UI.
+
+The release workflow runs on pushes to `main`. If no release exists for the
+version in `Cargo.toml`, it builds all six binaries and publishes them with
+checksums and notes from `CHANGELOG.md`. An existing release is
+left unchanged. If a failed publication leaves a draft release, review or
+remove the draft before rerunning the workflow. The workflow needs Actions
+permission to write repository contents and create release tags.
 
 ## Project layout
 
@@ -19,6 +54,7 @@ transfers file contents using **serial chunked pull-based requests** (one file a
 - `src/file_index.rs` — indexed REST file listing and background reconciliation
 - `src/p2p.rs` — libp2p discovery, heartbeat, and peer connection lifecycle
 - `src/sync.rs` — P2P file replication protocol, manifest diffing, and **serial chunked transfers**
+- `build.rs` — validates `web/index.html` and tracks changes to the embedded web UI
 - `tests/webdav_tests.rs` — WebDAV helper tests
 - `tests/db_tests.rs` — SQLite persistence integration tests
 - `tests/p2p_tests.rs` — P2P identity/discovery helper tests
@@ -47,7 +83,7 @@ You can override host and port with environment variables:
   (default: `2`, allowed: `1..=4`)
 - `P2P_SYNC_MAX_INBOUND_CHUNKS` — globally prepared inbound chunk responses
   (default: `2`, allowed: `1..=4`)
-- `WEB_DIR` — directory containing the static web UI (default: `./web`)
+- `WEB_DIR` — optional directory overriding the embedded web UI (default: `./web`)
 
 **Sync configuration:**
 - Chunk size: **1 MiB** (1048576 bytes) — hardcoded in `sync.rs`, not configurable via env var
@@ -115,7 +151,7 @@ Example responses:
 ```json
 {
   "status": "ok",
-  "version": "0.1.0",
+  "version": "0.1.6",
   "uptime_seconds": 123
 }
 ```
@@ -146,7 +182,13 @@ The API is started from `main.rs` alongside the WebDAV server, and it queries th
 
 ### Web UI
 
-The REST API listener also serves the static Vue web application from `WEB_DIR` (default: `./web`). Place the built frontend files, including `index.html` and its assets, directly in that directory. The web UI is served without authentication; API endpoints retain their authentication rules. Client-side routes fall back to `index.html`, while unknown `/api/...` GET routes return 404. If `index.html` is missing, the web UI is disabled and the REST API remains available.
+The REST API listener serves the Vue web application embedded in the binary.
+If `WEB_DIR` (default: `./web`) contains `index.html`, its files override the
+embedded UI; otherwise the embedded UI is used and the missing file is logged.
+The web UI is served without authentication; API endpoints retain their
+authentication rules. Client-side routes fall back to `index.html`, while
+unknown `/api/...` GET routes return 404. Building from source requires the
+complete built frontend in `web/`, including `index.html`.
 
 With the default API settings, open `http://127.0.0.1:3000/` to access the UI.
 

@@ -70,7 +70,10 @@ async fn run() -> std::io::Result<()> {
     let web_dir = if web_dir.join("index.html").is_file() {
         Some(web_dir)
     } else {
-        eprintln!("No index.html in {}; web UI disabled", web_dir.display());
+        eprintln!(
+            "No index.html in {}; using embedded web UI",
+            web_dir.display()
+        );
         None
     };
     tokio::spawn(api::run_server(api_addr, api_state, web_dir));

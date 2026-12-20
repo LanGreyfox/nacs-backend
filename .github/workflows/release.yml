@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      should_release: ${{ steps.release.outputs.should_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check release version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "nacs-backend") | .version')"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Unsupported package version: $version"
+            exit 1
+          fi
+          tag="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          export tag
+          release_state="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.tag) | if .draft then "draft" else "published" end')"
+          if [[ "$release_state" == "published" ]]; then
+            echo "Release $tag already exists; skipping."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [[ -n "$release_state" ]]; then
+            echo "::error::A draft release for $tag already exists. Review or remove it before rerunning."
+            exit 1
+          fi
+
+          if ! awk -v version="$version" '
+            index($0, "## [" version "]") == 1 &&
+              substr($0, length("## [" version "]") + 1) ~ /^([[:space:]]|$)/ { found = 1 }
+            END { exit !found }
+          ' CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $version."
+            exit 1
+          fi
+
+          tag_ref="$(git ls-remote --tags origin "refs/tags/$tag")"
+          if [[ -n "$tag_ref" ]]; then
+            git fetch --no-tags origin "refs/tags/$tag"
+            tag_commit="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $tag points to $tag_commit, not $GITHUB_SHA."
+              exit 1
+            fi
+          fi
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-gnu
+          - aarch64-unknown-linux-musl
+          - armv7-unknown-linux-gnueabihf
+          - armv7-unknown-linux-musleabihf
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        uses: taiki-e/install-action@cross
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build binary
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cross build --release --locked --target "$TARGET"
+          mkdir -p dist
+          install -m 755 "target/$TARGET/release/nacs-backend" "dist/nacs-backend-$VERSION-$TARGET"
+          test -s "dist/nacs-backend-$VERSION-$TARGET"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare release notes and checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl \
+              aarch64-unknown-linux-gnu aarch64-unknown-linux-musl \
+              armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf; do
+            test -s "dist/nacs-backend-$VERSION-$target"
+          done
+          (cd dist && sha256sum nacs-backend-* > SHA256SUMS)
+          awk -v version="$VERSION" '
+            index($0, "## [" version "]") == 1 &&
+              substr($0, length("## [" version "]") + 1) ~ /^([[:space:]]|$)/ { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag_ref="$(git ls-remote --tags origin "refs/tags/$TAG")"
+          if [[ -n "$tag_ref" ]]; then
+            git fetch --no-tags origin "refs/tags/$TAG"
+            tag_commit="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $TAG points to $tag_commit, not $GITHUB_SHA."
+              exit 1
+            fi
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" > /dev/null
+          fi
+
+          release_flags=()
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/* --verify-tag --title "$TAG" \
+            --notes-file release-notes.md "${release_flags[@]}"

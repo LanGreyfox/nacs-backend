@@ -4,7 +4,7 @@
 | Attribute | Value |
 |-----------|-------|
 | **Language** | Rust |
-| **Version** | 0.1.4 (see Cargo.toml and CHANGELOG.md) |
+| **Version** | 0.1.6 (see Cargo.toml and CHANGELOG.md) |
 | **Primary Function** | WebDAV server with P2P discovery, file sync, and a monitoring REST API based on `dav-server`, `libp2p`, and `axum` |
 
 ---
@@ -21,7 +21,8 @@
 │   ├── p2p.rs               # P2P peer discovery with libp2p and mDNS
 │   ├── sync.rs              # P2P file replication protocol (serial chunked transfers)
 │   └── lib.rs               # Library exports and shared functionality
-├── web/                     # Static Vue build served by the REST API
+├── web/                     # Static Vue build embedded in the binary
+├── build.rs                 # Track web assets and validate the embedded index
 ├── tests/
 │   ├── webdav_tests.rs      # WebDAV helper tests
 │   ├── db_tests.rs          # SQLite persistence integration tests
@@ -34,6 +35,7 @@
 ├── README.md                # User-facing project documentation
 ├── CHANGELOG.md             # Keep a Changelog history
 ├── .github/workflows/ci.yml # CI: fmt check, clippy -D warnings, release build, cargo test --all
+├── .github/workflows/release.yml # Linux release binaries and checksums
 ├── data/                    # WebDAV storage directory (auto-created)
 ├── sqlite/                  # SQLite storage directory (auto-created)
 ├── .gitignore               # Git ignore rules
@@ -58,6 +60,9 @@
 | `serde` / `serde_json` | 1.0.229 / 1.0.154 | Serialization (web UI status payloads, JSON handling) |
 | `chrono` | 0.4.45 | Timestamp parsing/formatting (RFC 3339) |
 | `tracing` | 0.1.44 | Structured logging (API layer) |
+| `include_dir` | 0.7.4 | Compile-time embedding of the `web/` directory |
+| `mime_guess` | 2.0.5 | MIME types for embedded web assets |
+| `percent-encoding` | 2.3.2 | Percent-decoding embedded asset request paths |
 
 ---
 
@@ -76,7 +81,7 @@
 ✅ REST API Auth: same Basic Auth credentials as WebDAV, with /health publicly readable; CORS allows any origin/method
 ✅ REST API Endpoints: /health, /api/v1/status, /api/v1/peers (paginated query), /api/v1/files
 ✅ REST file listing: SQLite pagination, incremental event updates, and background reconciliation every 60s after the previous scan; first request waits for the initial scan
-✅ Web UI: static Vue build served from WEB_DIR (default ./web; place built files including index.html there) on the REST API port, public, with SPA fallback; disabled if index.html is missing
+✅ Web UI: embedded Vue build served on the REST API port; WEB_DIR (default ./web) overrides it when index.html exists, with SPA fallback
 ✅ P2P Discovery: mDNS-based peer discovery (query interval ~15s, advertisement TTL 60s)
 ✅ P2P Transport: TCP with Noise encryption & Yamux multiplexing
 ✅ P2P Security: encrypted transport, but no mutual peer authentication yet
@@ -147,7 +152,7 @@ let (p2p_query_tx, p2p_query_rx) = tokio::sync::mpsc::channel(32);
 // P2P worker: owns the swarm, consumes WebDAV events and API queries
 tokio::spawn(p2p::run_discovery(sqlite_dir, dir, database, p2p_rx, p2p_query_rx));
 
-// REST API + optional web UI (runs concurrently with the WebDAV server)
+// REST API + web UI (runs concurrently with the WebDAV server)
 let api_state = api::ApiState { database, p2p_query_tx, auth_user, auth_pass };
 tokio::spawn(api::run_server(api_addr, api_state, web_dir));
 
@@ -168,7 +173,7 @@ let web_dir = web_dir.join("index.html").is_file().then_some(web_dir);
 tokio::spawn(api::run_server(api_addr, api_state, web_dir));
 ```
 
-The API exposes `/health`, `/api/v1/status`, `/api/v1/peers`, and `/api/v1/files` and reuses the same WebDAV credentials for protected routes. The optional public web UI is served on this listener; unknown client-side routes fall back to `index.html`, while unknown `/api/...` GET routes return 404.
+The API exposes `/health`, `/api/v1/status`, `/api/v1/peers`, and `/api/v1/files` and reuses the same WebDAV credentials for protected routes. The embedded public web UI is served on this listener unless an external directory with `index.html` overrides it; unknown client-side routes fall back to `index.html`, while unknown `/api/...` GET routes return 404.
 
 ### SQLite Event Persistence
 ```rust
@@ -247,6 +252,12 @@ pub async fn run_discovery(
 | **Set WebDAV host/port** | `WEBDAV_HOST=0.0.0.0 WEBDAV_PORT=4918 cargo run` |
 | **Set Web UI directory** | `WEB_DIR=/path/to/web cargo run` |
 
+The release workflow runs on pushes to `main` and publishes an absent
+`v<Cargo.toml version>` release with changelog notes. It uses `cross` to build
+GNU and musl binaries for x86_64, aarch64, and armv7, alongside `SHA256SUMS`.
+Each binary embeds the web UI. Existing releases are skipped; a leftover draft
+requires manual review or removal before rerunning.
+
 ---
 
 ## ⚠️ Ignore in Future Reads
@@ -261,7 +272,7 @@ pub async fn run_discovery(
 | Field | Value |
 |-------|-------|
 | **Created** | Automatically for agent project context |
-| **Last Updated** | 2026-12-06 (v0.1.4: indexed REST file listing and background reconciliation) |
+| **Last Updated** | 2026-12-20 (v0.1.6: Linux release workflow) |
 | **Status** | ✅ Active project info for future interactions |
 | **P2P Status** | ✅ Peer discovery, keepalive, heartbeat, dial guards, reconnect sweep, serial chunked file sync, and REST monitoring API implemented |
 
