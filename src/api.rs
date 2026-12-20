@@ -1,16 +1,18 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::{
     Router,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Json},
     routing::get,
 };
 use chrono::{DateTime, Utc};
+use include_dir::{Dir, include_dir};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
@@ -37,6 +39,7 @@ struct HealthResponse {
 }
 
 static START_TIME: std::sync::OnceLock<SystemTime> = std::sync::OnceLock::new();
+static WEB_ASSETS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/web");
 
 fn get_uptime() -> u64 {
     let start = START_TIME.get_or_init(SystemTime::now);
@@ -334,12 +337,38 @@ pub async fn run_server(addr: SocketAddr, state: ApiState, web_dir: Option<PathB
 
 pub fn build_router_with_web(state: ApiState, web_dir: Option<PathBuf>) -> Router {
     let router = build_router(state);
-    let Some(dir) = web_dir else {
-        return router;
+    match web_dir {
+        Some(dir) => {
+            let index = dir.join("index.html");
+            router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+        }
+        None => router.fallback(get(embedded_web)),
+    }
+}
+
+async fn embedded_web(uri: Uri) -> impl IntoResponse {
+    let path = percent_decode_str(uri.path().trim_start_matches('/')).decode_utf8();
+    let Ok(path) = path else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
-    // SPA fallback: unknown paths get index.html so client-side routing works.
-    let index = dir.join("index.html");
-    router.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+    if !Path::new(path.as_ref())
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let file = WEB_ASSETS.get_file(path.as_ref()).unwrap_or_else(|| {
+        WEB_ASSETS
+            .get_file("index.html")
+            .expect("embedded index.html")
+    });
+    let content_type = mime_guess::from_path(file.path()).first_or_octet_stream();
+    (
+        [(header::CONTENT_TYPE, content_type.as_ref())],
+        axum::body::Bytes::from_static(file.contents()),
+    )
+        .into_response()
 }
 
 async fn api_not_found() -> StatusCode {
