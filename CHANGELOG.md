@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   example `nacs-backend-0.1.6-x86_64-linux-gnu`).
 - Bumped the project version to 0.1.6.
 
+### Fixed
+
+- Bundle SQLite in the binary so Linux release builds do not require a system
+  `libsqlite3` development package.
+
 ## [0.1.5] - 2026-12-10
 
 ### Fixed

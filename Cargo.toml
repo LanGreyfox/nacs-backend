@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 dav-server = "0.11.0"
 libp2p = { version = "0.57.1", features = ["cbor", "macros", "mdns", "noise", "ping", "request-response", "tcp", "tokio", "yamux"] }
-rusqlite = "0.41.1"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 tokio = { version = "1.54.1", features = ["full"] }
 hyper = { version = "1.12.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
