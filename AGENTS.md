@@ -54,7 +54,7 @@
 | `tower-http` | 0.7.1 | API middleware: auth, CORS, static file serving (`ServeDir`/`ServeFile`), tracing |
 | `tower` (dev-dep) | 0.5.3 | `Oneshot` stack used by REST API tests |
 | `libp2p` | 0.57.1 | P2P networking (mdns, ping, request-response CBOR, noise, yamux, tcp, tokio) |
-| `rusqlite` | 0.41.1 | SQLite database support (bundled background worker) |
+| `rusqlite` | 0.41.1 | SQLite database support (bundled SQLite, no system library required) |
 | `crc32fast` | 1.5.4 | CRC32 checksum calculation (faster on ARM/Raspberry PI) |
 | `base64` | 0.23.1 | Basic Auth credential decoding |
 | `serde` / `serde_json` | 1.0.229 / 1.0.154 | Serialization (web UI status payloads, JSON handling) |
