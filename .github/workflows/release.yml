@@ -86,13 +86,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-gnu
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-gnu
-          - aarch64-unknown-linux-musl
-          - armv7-unknown-linux-gnueabihf
-          - armv7-unknown-linux-musleabihf
+        include:
+          - target: x86_64-unknown-linux-gnu
+            asset: x86_64-linux-gnu
+          - target: x86_64-unknown-linux-musl
+            asset: x86_64-linux-musl
+          - target: aarch64-unknown-linux-gnu
+            asset: aarch64-linux-gnu
+          - target: aarch64-unknown-linux-musl
+            asset: aarch64-linux-musl
+          - target: armv7-unknown-linux-gnueabihf
+            asset: armv7-linux-gnueabihf
+          - target: armv7-unknown-linux-musleabihf
+            asset: armv7-linux-musleabihf
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -113,13 +119,14 @@ jobs:
       - name: Build binary
         env:
           TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           cross build --release --locked --target "$TARGET"
           mkdir -p dist
-          install -m 755 "target/$TARGET/release/nacs-backend" "dist/nacs-backend-$VERSION-$TARGET"
-          test -s "dist/nacs-backend-$VERSION-$TARGET"
+          install -m 755 "target/$TARGET/release/nacs-backend" "dist/nacs-backend-$VERSION-$ASSET"
+          test -s "dist/nacs-backend-$VERSION-$ASSET"
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
@@ -150,10 +157,10 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl \
-              aarch64-unknown-linux-gnu aarch64-unknown-linux-musl \
-              armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf; do
-            test -s "dist/nacs-backend-$VERSION-$target"
+          for asset in x86_64-linux-gnu x86_64-linux-musl \
+              aarch64-linux-gnu aarch64-linux-musl \
+              armv7-linux-gnueabihf armv7-linux-musleabihf; do
+            test -s "dist/nacs-backend-$VERSION-$asset"
           done
           (cd dist && sha256sum nacs-backend-* > SHA256SUMS)
           awk -v version="$VERSION" '

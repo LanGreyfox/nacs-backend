@@ -30,9 +30,9 @@ Download the binary for your target and `SHA256SUMS` from the same release.
 For example, for x86_64 GNU on version 0.1.6:
 
 ```bash
-grep '  nacs-backend-0.1.6-x86_64-unknown-linux-gnu$' SHA256SUMS | sha256sum -c
-chmod +x nacs-backend-0.1.6-x86_64-unknown-linux-gnu
-WEBDAV_USER="youruser" WEBDAV_PASS="yourpassword" ./nacs-backend-0.1.6-x86_64-unknown-linux-gnu
+grep '  nacs-backend-0.1.6-x86_64-linux-gnu$' SHA256SUMS | sha256sum -c
+chmod +x nacs-backend-0.1.6-x86_64-linux-gnu
+WEBDAV_USER="youruser" WEBDAV_PASS="yourpassword" ./nacs-backend-0.1.6-x86_64-linux-gnu
 ```
 
 The web UI is embedded in each binary; no separate download is required.
