@@ -50,6 +50,7 @@ permission to write repository contents and create release tags.
 - `src/main.rs` — binary entry point and startup wiring
 - `src/api.rs` — REST monitoring API for health, sync status, peers, and file manifests
 - `src/webdav.rs` — WebDAV request handling, auth, and event mapping
+- `src/tls.rs` — TLS configuration, self-signed certificate generation, and TLS listener
 - `src/db.rs` — SQLite persistence layer and background worker
 - `src/file_index.rs` — indexed REST file listing and background reconciliation
 - `src/p2p.rs` — libp2p discovery, heartbeat, and peer connection lifecycle
@@ -59,16 +60,18 @@ permission to write repository contents and create release tags.
 - `tests/db_tests.rs` — SQLite persistence integration tests
 - `tests/p2p_tests.rs` — P2P identity/discovery helper tests
 - `tests/sync_tests.rs` — P2P sync protocol and chunk transfer tests
+- `tests/tls_tests.rs` — self-signed certificate generation and TLS handshake tests
 
 ## Default configuration
 
-- Default WebDAV listening address: `127.0.0.1:4918`
-- Default REST API listening address: `127.0.0.1:3000`
+- Default WebDAV listening address: `https://127.0.0.1:4918`
+- Default REST API listening address: `https://127.0.0.1:3000`
 - Default P2P listening port: `4001`
 - Data directory: `./data` (created automatically)
 - SQLite directory: `./sqlite` (created automatically)
 
 The SQLite database file is stored as `./sqlite/webdav.db`.
+The self-signed TLS certificate and private key are stored as `./sqlite/tls_cert.pem` and `./sqlite/tls_key.pem`.
 The persistent P2P identity key is stored in `./sqlite/`.
 By default port `4001` uses `./sqlite/p2p_identity.key`; other P2P ports use `./sqlite/p2p_identity-<port>.key` so multiple local nodes do not share the same PeerId.
 
@@ -84,6 +87,9 @@ You can override host and port with environment variables:
 - `P2P_SYNC_MAX_INBOUND_CHUNKS` — globally prepared inbound chunk responses
   (default: `2`, allowed: `1..=4`)
 - `WEB_DIR` — optional directory overriding the embedded web UI (default: `./web`)
+- `TLS_ENABLED` — enable HTTPS on both listeners (default: `true`; set to `false`, `0`, `no`, or `off` for plain HTTP)
+- `TLS_CERT` / `TLS_KEY` — optional PEM certificate and private key paths; both must be set together and disable automatic self-signed generation
+- `TLS_HOSTNAMES` — comma-separated additional hostnames/IPs to include in the SAN list when generating a self-signed certificate
 
 **Sync configuration:**
 - Chunk size: **1 MiB** (1048576 bytes) — hardcoded in `sync.rs`, not configurable via env var
@@ -105,9 +111,29 @@ The server expects these variables to be set; it exits with an error if either i
 
 The server allows unauthenticated `OPTIONS` requests, while all other WebDAV methods require Basic Authentication.
 
+## TLS / transport encryption
+
+Both the REST API and WebDAV listeners use HTTPS by default. On first startup,
+when no `TLS_CERT`/`TLS_KEY` pair is configured, the server generates a
+self-signed ECDSA certificate and stores it in `./sqlite/tls_cert.pem` and
+`./sqlite/tls_key.pem`. The private key file is created with mode `0600`.
+Existing certificate files are reused across restarts; delete both files to
+generate a new certificate.
+
+The generated certificate includes `localhost`, `127.0.0.1`, `::1`, the
+configured bind hosts (`WEBDAV_HOST` / `API_HOST`), the system hostname, and
+any entries from `TLS_HOSTNAMES`. Because the certificate is self-signed,
+clients must either trust `./sqlite/tls_cert.pem` (for example
+`curl --cacert ./sqlite/tls_cert.pem ...`) or explicitly accept the certificate
+warning. The private key is never served by the API or WebDAV listener.
+
+To use an existing certificate and key instead, set `TLS_CERT` and `TLS_KEY`.
+Setting `TLS_ENABLED=false` disables TLS and restores plain HTTP on both
+listeners for backwards compatibility.
+
 ## REST API
 
-The service starts a second HTTP listener for monitoring and inspection. This REST API is independent from the WebDAV endpoint and is used to check peer state, sync status, and the current manifest.
+The service starts a second HTTPS listener for monitoring and inspection. This REST API is independent from the WebDAV endpoint and is used to check peer state, sync status, and the current manifest.
 
 ### Authentication
 
@@ -190,7 +216,7 @@ authentication rules. Client-side routes fall back to `index.html`, while
 unknown `/api/...` GET routes return 404. Building from source requires the
 complete built frontend in `web/`, including `index.html`.
 
-With the default API settings, open `http://127.0.0.1:3000/` to access the UI.
+With the default API settings, open `https://127.0.0.1:3000/` to access the UI.
 
 ## Persistence
 

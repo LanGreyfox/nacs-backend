@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Automatic self-signed TLS certificate generation on startup, stored in
+  `./sqlite/tls_cert.pem` and `./sqlite/tls_key.pem`, with HTTPS enabled for the
+  REST API and WebDAV listeners. `TLS_CERT`/`TLS_KEY`, `TLS_HOSTNAMES`, and
+  `TLS_ENABLED` environment variables allow custom certificates, extra SANs, or
+  disabling TLS.
+
 ## [0.1.6] - 2026-12-20
 
 ### Added

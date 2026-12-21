@@ -3,6 +3,7 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::auth::{build_unauthorized_response, is_authorized, parse_basic_credentials};
@@ -12,7 +13,10 @@ use dav_server::{DavHandler, fakels::FakeLs, localfs::LocalFs};
 use hyper::header::{AUTHORIZATION, USER_AGENT};
 use hyper::{Method, StatusCode, Uri, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
+use rustls::ServerConfig;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 
 pub async fn ensure_data_dir(dir: impl AsRef<Path>) -> io::Result<()> {
     tokio::fs::create_dir_all(dir).await
@@ -338,11 +342,128 @@ async fn process_file_events(
     }
 }
 
+#[derive(Clone)]
+struct ConnectionContext {
+    dav_server: DavHandler,
+    username: String,
+    password: String,
+    database: Database,
+    p2p: P2pHandle,
+    data_dir: PathBuf,
+    event_tx: tokio::sync::mpsc::Sender<(SpawnP2pAnnouncementParams, bool)>,
+}
+
+async fn serve_connection<S>(stream: S, ctx: ConnectionContext)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(stream);
+    if let Err(err) = http1::Builder::new()
+        .serve_connection(
+            io,
+            service_fn({
+                move |req| {
+                    let ctx = ctx.clone();
+                    async move {
+                        let ConnectionContext {
+                            dav_server,
+                            username,
+                            password,
+                            database,
+                            p2p,
+                            data_dir,
+                            event_tx,
+                        } = ctx;
+                        let method = req.method().clone();
+                        let uri = req.uri().clone();
+                        let user_agent = req
+                            .headers()
+                            .get(USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("<none>")
+                            .to_string();
+                        let destination = req
+                            .headers()
+                            .get("Destination")
+                            .and_then(|v| v.to_str().ok())
+                            .map(normalize_destination);
+
+                        let authorized =
+                            is_authorized(req.headers(), &username, &password, &method);
+
+                        if !authorized {
+                            let auth_reason = match req
+                                .headers()
+                                .get(AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                None => "missing or invalid Authorization header",
+                                Some(raw) if parse_basic_credentials(raw).is_none() => {
+                                    "could not parse Basic credentials"
+                                }
+                                Some(_) => "username/password mismatch",
+                            };
+                            eprintln!(
+                                "WebDAV {} {} unauthorized (ua={user_agent}): {auth_reason}",
+                                method, uri
+                            );
+
+                            let resp = build_unauthorized_response(&method);
+                            return Ok::<_, Infallible>(resp);
+                        }
+
+                        let response = dav_server.handle(req).await;
+                        let status = response.status();
+                        let event = map_to_event(&method, status, &uri, destination.as_deref());
+                        if let Some(event_kind) = event_kind_for_storage(&event) {
+                            let source_path = normalize_request_path(uri.path());
+                            let final_path =
+                                destination.clone().unwrap_or_else(|| source_path.clone());
+                            let should_hash = matches!(
+                                event_kind,
+                                EventKind::Created
+                                    | EventKind::Edited
+                                    | EventKind::Renamed
+                                    | EventKind::Moved
+                                    | EventKind::Copied
+                            );
+
+                            let params = SpawnP2pAnnouncementParams {
+                                event_kind,
+                                source_path,
+                                destination_path: destination.clone(),
+                                username: username.clone(),
+                                method: method.as_str().to_string(),
+                                status_code: status.as_u16(),
+                                data_dir: data_dir.clone(),
+                                final_path,
+                                database: database.clone(),
+                                p2p: p2p.clone(),
+                            };
+                            if event_tx.send((params, should_hash)).await.is_err() {
+                                eprintln!("webdav event worker stopped; change was not announced");
+                            }
+                        }
+
+                        log_file_event(&event, &method, &uri, status, &user_agent);
+
+                        Ok::<_, Infallible>(response)
+                    }
+                }
+            }),
+        )
+        .await
+    {
+        eprintln!("Failed serving: {err:?}");
+    }
+}
+
 pub async fn run_server(
     addr: SocketAddr,
     dir: impl AsRef<Path>,
     database: Database,
     p2p: P2pHandle,
+    tls_config: Option<Arc<ServerConfig>>,
 ) -> io::Result<()> {
     ensure_data_dir(dir.as_ref()).await?;
     // Read credentials from environment
@@ -355,113 +476,42 @@ pub async fn run_server(
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(128);
     tokio::spawn(process_file_events(event_rx));
 
-    println!("WebDAV listening on http://{addr}");
+    let acceptor = tls_config.map(TlsAcceptor::from);
+    let scheme = if acceptor.is_some() { "https" } else { "http" };
+    println!("WebDAV listening on {scheme}://{addr}");
+
+    let ctx = ConnectionContext {
+        dav_server,
+        username,
+        password,
+        database,
+        p2p,
+        data_dir,
+        event_tx,
+    };
 
     loop {
-        let (stream, _) = listener.accept().await?;
-        let dav_server = dav_server.clone();
-        let database = database.clone();
-        let p2p = p2p.clone();
-        let data_dir = data_dir.clone();
-        let event_tx = event_tx.clone();
-        let username = username.clone();
-        let password = password.clone();
-        let io = TokioIo::new(stream);
+        let (stream, peer_addr) = listener.accept().await?;
+        let ctx = ctx.clone();
+        let acceptor = acceptor.clone();
 
         tokio::task::spawn(async move {
-            if let Err(err) = http1::Builder::new()
-                .serve_connection(
-                    io,
-                    service_fn({
-                        move |req| {
-                            let dav_server = dav_server.clone();
-                            let username = username.clone();
-                            let password = password.clone();
-                            let database = database.clone();
-                            let p2p = p2p.clone();
-                            let data_dir = data_dir.clone();
-                            let event_tx = event_tx.clone();
-                            async move {
-                                let method = req.method().clone();
-                                let uri = req.uri().clone();
-                                let user_agent = req
-                                    .headers()
-                                    .get(USER_AGENT)
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("<none>")
-                                    .to_string();
-                                let destination = req
-                                    .headers()
-                                    .get("Destination")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(normalize_destination);
-
-                                let authorized = is_authorized(req.headers(), &username, &password, &method);
-
-                                if !authorized {
-                                    let auth_reason = match req
-                                        .headers()
-                                        .get(AUTHORIZATION)
-                                        .and_then(|v| v.to_str().ok())
-                                    {
-                                        None => "missing or invalid Authorization header",
-                                        Some(raw) if parse_basic_credentials(raw).is_none() => {
-                                            "could not parse Basic credentials"
-                                        }
-                                        Some(_) => "username/password mismatch",
-                                    };
-                                    eprintln!(
-                                        "WebDAV {} {} unauthorized (ua={user_agent}): {auth_reason}",
-                                        method, uri
-                                    );
-
-                                    let resp = build_unauthorized_response(&method);
-                                    return Ok::<_, Infallible>(resp);
-                                }
-
-                                let response = dav_server.handle(req).await;
-                                let status = response.status();
-                                let event = map_to_event(&method, status, &uri, destination.as_deref());
-                                if let Some(event_kind) = event_kind_for_storage(&event) {
-                                    let source_path = normalize_request_path(uri.path());
-                                    let final_path =
-                                        destination.clone().unwrap_or_else(|| source_path.clone());
-                                    let should_hash = matches!(
-                                        event_kind,
-                                        EventKind::Created
-                                            | EventKind::Edited
-                                            | EventKind::Renamed
-                                            | EventKind::Moved
-                                            | EventKind::Copied
-                                    );
-
-                                    let params = SpawnP2pAnnouncementParams {
-                                        event_kind,
-                                        source_path,
-                                        destination_path: destination.clone(),
-                                        username: username.clone(),
-                                        method: method.as_str().to_string(),
-                                        status_code: status.as_u16(),
-                                        data_dir: data_dir.clone(),
-                                        final_path,
-                                        database: database.clone(),
-                                        p2p: p2p.clone(),
-                                    };
-                                    if event_tx.send((params, should_hash)).await.is_err() {
-                                        eprintln!("webdav event worker stopped; change was not announced");
-                                    }
-                                }
-
-                                log_file_event(&event, &method, &uri, status, &user_agent);
-
-                                Ok::<_, Infallible>(response)
-                            }
+            match acceptor {
+                Some(acceptor) => {
+                    match tokio::time::timeout(
+                        crate::tls::HANDSHAKE_TIMEOUT,
+                        acceptor.accept(stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => serve_connection(stream, ctx).await,
+                        Ok(Err(err)) => {
+                            eprintln!("WebDAV TLS handshake from {peer_addr} failed: {err}")
                         }
-                    }),
-                )
-                .await
-            {
-                eprintln!("Failed serving: {err:?}");
+                        Err(_) => eprintln!("WebDAV TLS handshake from {peer_addr} timed out"),
+                    }
+                }
+                None => serve_connection(stream, ctx).await,
             }
         });
     }

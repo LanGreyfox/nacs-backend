@@ -20,6 +20,7 @@
 │   ├── webdav.rs            # WebDAV server implementation and semantic FileEvent classification
 │   ├── p2p.rs               # P2P peer discovery with libp2p and mDNS
 │   ├── sync.rs              # P2P file replication protocol (serial chunked transfers)
+│   ├── tls.rs               # Self-signed TLS certificate generation and TLS listener
 │   └── lib.rs               # Library exports and shared functionality
 ├── web/                     # Static Vue build embedded in the binary
 ├── build.rs                 # Track web assets and validate the embedded index
@@ -28,6 +29,7 @@
 │   ├── db_tests.rs          # SQLite persistence integration tests
 │   ├── api_tests.rs         # REST API endpoint tests (axum router tests)
 │   ├── p2p_tests.rs         # P2P discovery and peer tests
+│   ├── tls_tests.rs         # Self-signed certificate and TLS handshake tests
 │   └── sync_tests.rs        # P2P sync protocol tests
 ├── Cargo.toml               # Dependencies & package configuration
 ├── Cargo.lock               # Pinned dependency lockfile
@@ -63,17 +65,21 @@
 | `include_dir` | 0.7.4 | Compile-time embedding of the `web/` directory |
 | `mime_guess` | 2.0.5 | MIME types for embedded web assets |
 | `percent-encoding` | 2.3.2 | Percent-decoding embedded asset request paths |
+| `rcgen` | 0.13.2 | Self-signed certificate generation |
+| `rustls` / `tokio-rustls` | 0.23.46 / 0.26.6 | TLS server configuration and async TLS streams |
 
 ---
 
 ## ⚙️ Configuration Summary
 ```
-✅ Default WebDAV Port: http://127.0.0.1:4918 (override via WEBDAV_HOST / WEBDAV_PORT)
-✅ Default REST API Port: http://127.0.0.1:3000 (override via API_HOST / API_PORT)
+✅ Default WebDAV Port: https://127.0.0.1:4918 (override via WEBDAV_HOST / WEBDAV_PORT)
+✅ Default REST API Port: https://127.0.0.1:3000 (override via API_HOST / API_PORT)
 ✅ Default P2P Port: 4001 (override via P2P_PORT)
 ✅ Data Directory: ./data (auto-created)
 ✅ SQLite Directory: ./sqlite (auto-created)
 ✅ SQLite File: ./sqlite/webdav.db
+✅ TLS Certificate/Key: ./sqlite/tls_cert.pem and ./sqlite/tls_key.pem (auto-generated self-signed if missing; private key mode 0600)
+✅ TLS Env: TLS_ENABLED (default true), TLS_CERT / TLS_KEY (custom PEM pair), TLS_HOSTNAMES (extra SANs)
 ✅ P2P Identity File: ./sqlite/p2p_identity.key for port 4001; ./sqlite/p2p_identity-<port>.key for other P2P ports (auto-created)
 ✅ Required Environment Variables: WEBDAV_USER / WEBDAV_PASS (startup aborts if either is missing)
 ✅ Lock System: FakeLs (for simple tests)
@@ -117,6 +123,8 @@
 - [x] P2P discovery tests in `tests/p2p_tests.rs`
 - [x] P2P sync protocol tests in `tests/sync_tests.rs`
 - [x] REST API tests in `tests/api_tests.rs` (router tests via `tower::Oneshot`)
+- [x] HTTPS for REST API and WebDAV with automatic self-signed certificate generation
+- [x] TLS tests in `tests/tls_tests.rs`
 - [ ] Prepared SQL statements in `src/main.rs` (DB worker currently re-prepares in `build_manifest`)
 
 ---

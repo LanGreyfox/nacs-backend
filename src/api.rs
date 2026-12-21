@@ -327,12 +327,27 @@ fn parse_timestamp(ts: &str) -> DateTime<Utc> {
     DateTime::UNIX_EPOCH
 }
 
-pub async fn run_server(addr: SocketAddr, state: ApiState, web_dir: Option<PathBuf>) {
+pub async fn run_server(
+    addr: SocketAddr,
+    state: ApiState,
+    web_dir: Option<PathBuf>,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+) {
     let app = build_router_with_web(state, web_dir);
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    info!("REST API listening on http://{}", addr);
-    axum::serve(listener, app).await.unwrap();
+    match tls_config {
+        Some(config) => {
+            info!("REST API listening on https://{}", addr);
+            let listener =
+                crate::tls::TlsListener::new(listener, tokio_rustls::TlsAcceptor::from(config));
+            axum::serve(listener, app).await.unwrap();
+        }
+        None => {
+            info!("REST API listening on http://{}", addr);
+            axum::serve(listener, app).await.unwrap();
+        }
+    }
 }
 
 pub fn build_router_with_web(state: ApiState, web_dir: Option<PathBuf>) -> Router {
