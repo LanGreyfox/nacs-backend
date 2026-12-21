@@ -4,7 +4,7 @@
 | Attribute | Value |
 |-----------|-------|
 | **Language** | Rust |
-| **Version** | 0.1.6 (see Cargo.toml and CHANGELOG.md) |
+| **Version** | 0.1.7 (see Cargo.toml and CHANGELOG.md) |
 | **Primary Function** | WebDAV server with P2P discovery, file sync, and a monitoring REST API based on `dav-server`, `libp2p`, and `axum` |
 
 ---
@@ -280,7 +280,7 @@ requires manual review or removal before rerunning.
 | Field | Value |
 |-------|-------|
 | **Created** | Automatically for agent project context |
-| **Last Updated** | 2026-12-20 (v0.1.6: Linux release workflow) |
+| **Last Updated** | 2026-12-21 (v0.1.7: TLS support) |
 | **Status** | ✅ Active project info for future interactions |
 | **P2P Status** | ✅ Peer discovery, keepalive, heartbeat, dial guards, reconnect sweep, serial chunked file sync, and REST monitoring API implemented |
 
