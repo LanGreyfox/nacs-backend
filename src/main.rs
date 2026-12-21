@@ -45,6 +45,22 @@ async fn run() -> std::io::Result<()> {
 
     webdav::ensure_data_dir(dir).await?;
     let database = db::Database::open(sqlite_dir, dir).await?;
+    let tls_enabled = std::env::var("TLS_ENABLED")
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(true);
+    let tls_config = if tls_enabled {
+        Some(nacs_backend::tls::server_config_from_env(
+            std::path::Path::new(sqlite_dir),
+            &[host.as_str(), api_host.as_str()],
+        )?)
+    } else {
+        None
+    };
     let (p2p_handle, p2p_rx) = sync::P2pHandle::channel();
     let (p2p_query_tx, p2p_query_rx) = tokio::sync::mpsc::channel(32);
 
@@ -76,7 +92,12 @@ async fn run() -> std::io::Result<()> {
         );
         None
     };
-    tokio::spawn(api::run_server(api_addr, api_state, web_dir));
+    tokio::spawn(api::run_server(
+        api_addr,
+        api_state,
+        web_dir,
+        tls_config.clone(),
+    ));
 
-    webdav::run_server(addr, dir, database, p2p_handle).await
+    webdav::run_server(addr, dir, database, p2p_handle, tls_config).await
 }
