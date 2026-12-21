@@ -78,7 +78,7 @@
 ✅ Data Directory: ./data (auto-created)
 ✅ SQLite Directory: ./sqlite (auto-created)
 ✅ SQLite File: ./sqlite/webdav.db
-✅ TLS Certificate/Key: ./sqlite/tls_cert.pem and ./sqlite/tls_key.pem (auto-generated self-signed if missing; private key mode 0600)
+✅ TLS Certificates: ./sqlite/tls_cert.pem (local CA, CA:TRUE, 10 years; import into trusted roots) and ./sqlite/tls_server_cert.pem (server leaf, 825 days, SANs) signed by ./sqlite/tls_key.pem (CA key) / ./sqlite/tls_server_key.pem (leaf key, both mode 0600); auto-generated if missing/legacy
 ✅ TLS Env: TLS_ENABLED (default true), TLS_CERT / TLS_KEY (custom PEM pair), TLS_HOSTNAMES (extra SANs)
 ✅ P2P Identity File: ./sqlite/p2p_identity.key for port 4001; ./sqlite/p2p_identity-<port>.key for other P2P ports (auto-created)
 ✅ Required Environment Variables: WEBDAV_USER / WEBDAV_PASS (startup aborts if either is missing)
@@ -123,7 +123,7 @@
 - [x] P2P discovery tests in `tests/p2p_tests.rs`
 - [x] P2P sync protocol tests in `tests/sync_tests.rs`
 - [x] REST API tests in `tests/api_tests.rs` (router tests via `tower::Oneshot`)
-- [x] HTTPS for REST API and WebDAV with automatic self-signed certificate generation
+- [x] HTTPS for REST API and WebDAV with automatic local CA and server certificate generation
 - [x] TLS tests in `tests/tls_tests.rs`
 - [ ] Prepared SQL statements in `src/main.rs` (DB worker currently re-prepares in `build_manifest`)
 

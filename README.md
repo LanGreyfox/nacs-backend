@@ -71,7 +71,7 @@ permission to write repository contents and create release tags.
 - SQLite directory: `./sqlite` (created automatically)
 
 The SQLite database file is stored as `./sqlite/webdav.db`.
-The self-signed TLS certificate and private key are stored as `./sqlite/tls_cert.pem` and `./sqlite/tls_key.pem`.
+The automatically generated local TLS CA certificate is stored as `./sqlite/tls_cert.pem`; the signed server certificate and key are stored as `./sqlite/tls_server_cert.pem` and `./sqlite/tls_server_key.pem`, and the CA key as `./sqlite/tls_key.pem`.
 The persistent P2P identity key is stored in `./sqlite/`.
 By default port `4001` uses `./sqlite/p2p_identity.key`; other P2P ports use `./sqlite/p2p_identity-<port>.key` so multiple local nodes do not share the same PeerId.
 
@@ -114,18 +114,31 @@ The server allows unauthenticated `OPTIONS` requests, while all other WebDAV met
 ## TLS / transport encryption
 
 Both the REST API and WebDAV listeners use HTTPS by default. On first startup,
-when no `TLS_CERT`/`TLS_KEY` pair is configured, the server generates a
-self-signed ECDSA certificate and stores it in `./sqlite/tls_cert.pem` and
-`./sqlite/tls_key.pem`. The private key file is created with mode `0600`.
-Existing certificate files are reused across restarts; delete both files to
-generate a new certificate.
+when no `TLS_CERT`/`TLS_KEY` pair is configured, the server generates a local
+CA certificate and a server certificate signed by that CA:
 
-The generated certificate includes `localhost`, `127.0.0.1`, `::1`, the
-configured bind hosts (`WEBDAV_HOST` / `API_HOST`), the system hostname, and
-any entries from `TLS_HOSTNAMES`. Because the certificate is self-signed,
-clients must either trust `./sqlite/tls_cert.pem` (for example
-`curl --cacert ./sqlite/tls_cert.pem ...`) or explicitly accept the certificate
-warning. The private key is never served by the API or WebDAV listener.
+- `./sqlite/tls_cert.pem` — local CA certificate (`CA:TRUE`, valid 10 years);
+  **import this file into the trusted root certificate store**
+- `./sqlite/tls_key.pem` — CA private key (mode `0600`)
+- `./sqlite/tls_server_cert.pem` — server certificate signed by the local CA
+  (valid 825 days, signed with the SANs below)
+- `./sqlite/tls_server_key.pem` — server private key (mode `0600`)
+
+The server certificate includes `localhost`, `127.0.0.1`, `::1`, the configured
+bind hosts (`WEBDAV_HOST` / `API_HOST`), the system hostname, and any entries
+from `TLS_HOSTNAMES` in its subject alternative names. Because it is signed by
+the local CA, importing `./sqlite/tls_cert.pem` into the operating system or
+browser trust store makes HTTPS connections valid without warnings, provided
+the accessed hostname or IP address is present in the SAN list (add LAN IPs via
+`TLS_HOSTNAMES` if you do not bind to them directly). Clients can alternatively
+trust the CA explicitly (`curl --cacert ./sqlite/tls_cert.pem ...`) or accept
+the certificate warning. The private keys are never served by the API or
+WebDAV listeners.
+
+Existing certificate files are reused across restarts. Certificates from
+earlier builds (without a separate CA/server pair) are detected and replaced
+automatically on startup. To rotate all certificates, delete the four files
+above and restart; clients must then trust the new `tls_cert.pem` again.
 
 To use an existing certificate and key instead, set `TLS_CERT` and `TLS_KEY`.
 Setting `TLS_ENABLED=false` disables TLS and restores plain HTTP on both

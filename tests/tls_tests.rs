@@ -30,21 +30,42 @@ async fn self_signed_certificate_is_generated_reused_and_usable() {
     let _first = load_or_generate_self_signed(&dir, &hosts).unwrap();
     let cert_path = dir.join("tls_cert.pem");
     let key_path = dir.join("tls_key.pem");
+    let server_cert_path = dir.join("tls_server_cert.pem");
+    let server_key_path = dir.join("tls_server_key.pem");
     assert!(cert_path.is_file());
     assert!(key_path.is_file());
+    assert!(server_cert_path.is_file());
+    assert!(server_key_path.is_file());
     let first_cert = fs::read(&cert_path).unwrap();
     let first_key = fs::read(&key_path).unwrap();
+    let first_server_cert = fs::read(&server_cert_path).unwrap();
+    let first_server_key = fs::read(&server_key_path).unwrap();
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        for path in [&key_path, &server_key_path] {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
+
+    let certificates: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cert_path)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        certificates[0]
+            .as_ref()
+            .windows(5)
+            .any(|window| { window == [0x06, 0x03, 0x55, 0x1d, 0x13] })
+    );
 
     let reused = load_or_generate_self_signed(&dir, &hosts).unwrap();
     assert_eq!(fs::read(&cert_path).unwrap(), first_cert);
     assert_eq!(fs::read(&key_path).unwrap(), first_key);
+    assert_eq!(fs::read(&server_cert_path).unwrap(), first_server_cert);
+    assert_eq!(fs::read(&server_key_path).unwrap(), first_server_key);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -61,10 +82,6 @@ async fn self_signed_certificate_is_generated_reused_and_usable() {
             .unwrap();
     });
 
-    let certificates: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cert_path)
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
     let mut roots = rustls::RootCertStore::empty();
     for certificate in certificates {
         roots.add(certificate).unwrap();

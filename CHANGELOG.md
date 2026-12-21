@@ -9,11 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Automatic self-signed TLS certificate generation on startup, stored in
-  `./sqlite/tls_cert.pem` and `./sqlite/tls_key.pem`, with HTTPS enabled for the
-  REST API and WebDAV listeners. `TLS_CERT`/`TLS_KEY`, `TLS_HOSTNAMES`, and
+- Automatic TLS certificate generation on startup, with HTTPS enabled for the
+  REST API and WebDAV listeners. A local CA certificate (`./sqlite/tls_cert.pem`,
+  `CA:TRUE`, valid 10 years) signs a server certificate
+  (`./sqlite/tls_server_cert.pem`, valid 825 days) stored alongside their
+  private keys (`./sqlite/tls_key.pem`, `./sqlite/tls_server_key.pem`, mode
+  `0600`). Import the CA certificate into the trusted root certificate store to
+  validate connections. `TLS_CERT`/`TLS_KEY`, `TLS_HOSTNAMES`, and
   `TLS_ENABLED` environment variables allow custom certificates, extra SANs, or
-  disabling TLS.
+  disabling TLS. Legacy single self-signed certificates are regenerated
+  automatically and IP addresses are no longer split into bogus DNS SANs.
 
 ## [0.1.6] - 2026-12-20
 
