@@ -190,7 +190,7 @@ Example responses:
 ```json
 {
   "status": "ok",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "uptime_seconds": 123
 }
 ```

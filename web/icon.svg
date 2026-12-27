@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">NACS: networked storage</title>
+  <defs>
+    <linearGradient id="background" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop stop-color="#172c46"/>
+      <stop offset="1" stop-color="#091524"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop stop-color="#72e5df"/>
+      <stop offset="1" stop-color="#27a4cc"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#background)"/>
+  <g fill="none" stroke="url(#accent)" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M128 69v39M79 97l38 23M177 97l-38 23M128 137v20" stroke-width="8"/>
+    <rect x="69" y="157" width="118" height="47" rx="12" stroke-width="8"/>
+    <path d="M88 188h38" stroke-width="6"/>
+  </g>
+  <g fill="#10243a" stroke="#70dedb" stroke-width="7">
+    <circle cx="128" cy="57" r="13"/>
+    <circle cx="68" cy="91" r="13"/>
+    <circle cx="188" cy="91" r="13"/>
+    <circle cx="128" cy="125" r="13"/>
+  </g>
+  <circle cx="166" cy="181" r="5" fill="#70dedb"/>
+</svg>
